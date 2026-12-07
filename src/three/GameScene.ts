@@ -53,7 +53,7 @@ export class GameScene {
 
   // Mesh tracking
   private fruitMeshes: Map<string, FruitMeshItem> = new Map();
-  private tileMeshes: THREE.Group[] = [];
+  private tileMeshes: THREE.Object3D[] = [];
   private obstacleMeshes: Map<string, THREE.Group> = new Map();
   private boardGroup: THREE.Group;
   private backgroundGroup: THREE.Group;
@@ -66,6 +66,8 @@ export class GameScene {
   private dragStartPos: { x: number; y: number } | null = null;
   private dragStartCell: { r: number; c: number } | null = null;
   private isPointerDown: boolean = false;
+  private inputEnabled: boolean = true;
+  private cleanupFns: (() => void)[] = [];
   public isTeleportSwapAllowed: boolean = false;
 
   // Animation & Rendering loop
@@ -382,6 +384,11 @@ export class GameScene {
   public syncGrid(grid: CellData[][], theme: ThemeType, skin: BoardSkin) {
     this.rows = grid.length;
     this.cols = grid[0].length;
+    this.selectedCell = null;
+    this.dragStartCell = null;
+    this.dragStartPos = null;
+    this.isPointerDown = false;
+    this.hintCell = null;
     this.applyTheme(theme, skin);
 
     // 1. Rebuild Board Tiles and Obstacles
@@ -398,7 +405,12 @@ export class GameScene {
           currentIds.add(cell.id);
           const targetWorldPos = this.cellToWorldPos(r, c);
 
-          if (!this.fruitMeshes.has(cell.id)) {
+          const existing = this.fruitMeshes.get(cell.id);
+          // A stale entry (mesh removed by an earlier clear) must not block the
+          // spawn of the fruit that now owns this id — that would leave a hole.
+          if (!existing || !existing.group.parent) {
+            if (existing) this.fruitMeshes.delete(cell.id);
+
             // New fruit to spawn
             const fruitGroup = createFruitGroup(cell.fruit, cell.special);
             fruitGroup.position.copy(targetWorldPos);
@@ -425,13 +437,15 @@ export class GameScene {
             item.targetC = c;
             item.targetPos.copy(targetWorldPos);
 
-            // If special changed
-            if (item.special !== cell.special) {
+            // Fruit type or special changed -> rebuild the model
+            if (item.fruit !== cell.fruit || item.special !== cell.special) {
+              const previousPos = item.group.position.clone();
               this.boardGroup.remove(item.group);
               const newFruitGroup = createFruitGroup(cell.fruit, cell.special);
-              newFruitGroup.position.copy(item.group.position);
+              newFruitGroup.position.copy(previousPos);
               this.boardGroup.add(newFruitGroup);
               item.group = newFruitGroup;
+              item.fruit = cell.fruit;
               item.special = cell.special;
             }
           }
@@ -452,6 +466,35 @@ export class GameScene {
   }
 
   private setupBoardTiles(grid: CellData[][], skin: BoardSkin) {
+    // A single backing plate under the whole grid. Without it the individual
+    // tiles float in space and the player loses track of which cell is which.
+    // The board lives in the XY plane (x = column, y = row, z = 0), so the
+    // plate spans columns in x and rows in y, with its thickness in z.
+    const plateGeo = new THREE.BoxGeometry(
+      this.cols * 1.22 + 0.36,
+      this.rows * 1.22 + 0.36,
+      0.12
+    );
+    const plateColors: Record<BoardSkin, number> = {
+      wood: 0xd8c9b2,
+      ice: 0x7dd3fc,
+      sakura: 0xfbcfe8,
+      starlight: 0x334155,
+      coral: 0x0d9488,
+    };
+    const plate = new THREE.Mesh(
+      plateGeo,
+      new THREE.MeshStandardMaterial({
+        color: plateColors[skin] ?? 0xd8c9b2,
+        roughness: 0.75,
+        metalness: 0.04,
+      })
+    );
+    plate.position.set(0, 0, -0.16);
+    plate.receiveShadow = true;
+    this.boardGroup.add(plate);
+    this.tileMeshes.push(plate);
+
     for (let r = 0; r < this.rows; r++) {
       for (let c = 0; c < this.cols; c++) {
         const cell = grid[r][c];
@@ -524,8 +567,11 @@ export class GameScene {
     this.camera.aspect = width / height;
 
     const spacing = 1.22;
-    const boardWidth = this.cols * spacing + 1.2;
-    const boardHeight = this.rows * spacing + 1.2;
+    // The backing plate is wider than the grid, the fruit meshes bulge past
+    // their cells and the tilted camera stretches the far corners — leave a
+    // generous margin so no row or column is ever cut off.
+    const boardWidth = this.cols * spacing + 2.6;
+    const boardHeight = this.rows * spacing + 2.6;
 
     const vFovRad = (this.camera.fov * Math.PI) / 180;
     const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * this.camera.aspect);
@@ -534,16 +580,13 @@ export class GameScene {
     const distForHeight = (boardHeight / 2) / Math.tan(vFovRad / 2);
     const distForWidth = (boardWidth / 2) / Math.tan(hFovRad / 2);
 
-    // Maximize viewport occupancy to 90% (scale by ~1.12 factor)
-    const fitDistance = Math.max(distForHeight, distForWidth) * 1.1;
+    // Fill the viewport without clipping the outer rows.
+    const fitDistance = Math.max(distForHeight, distForWidth) * 1.04;
 
-    // Gentle 3D perspective angle: tilted slightly from above
-    const pitch = 0.22; // ~12 degrees tilt
-    this.camera.position.set(
-      0,
-      Math.sin(pitch) * fitDistance * 0.22,
-      Math.cos(pitch) * fitDistance
-    );
+    // Look at the board straight on. The fruits are modelled in 3D and keep
+    // their volume from this angle, while a tilted camera would crop the
+    // outer rows and make it hard to tell which cell a fruit belongs to.
+    this.camera.position.set(0, 0, fitDistance);
     this.camera.lookAt(0, 0, 0);
     this.camera.updateProjectionMatrix();
   }
@@ -663,22 +706,63 @@ export class GameScene {
    * Resyncs all fruit mesh coordinates with grid data to ensure 100% alignment
    */
   public syncPositionsFromGrid(grid: CellData[][]) {
+    const liveIds = new Set<string>();
+
     for (let r = 0; r < grid.length; r++) {
       for (let c = 0; c < grid[r].length; c++) {
         const cell = grid[r][c];
-        if (cell.fruit) {
-          const item = this.fruitMeshes.get(cell.id);
-          if (item) {
-            item.r = r;
-            item.c = c;
-            item.targetR = r;
-            item.targetC = c;
-            const targetPos = this.cellToWorldPos(r, c);
-            item.targetPos.copy(targetPos);
-            item.group.position.copy(targetPos);
-            item.animState = 'idle';
+        if (!cell.fruit) continue;
+
+        liveIds.add(cell.id);
+        const targetPos = this.cellToWorldPos(r, c);
+        const item = this.fruitMeshes.get(cell.id);
+
+        if (item) {
+          item.r = r;
+          item.c = c;
+          item.targetR = r;
+          item.targetC = c;
+          item.targetPos.copy(targetPos);
+          item.group.position.copy(targetPos);
+          item.animState = 'idle';
+          if (item.fruit !== cell.fruit || item.special !== cell.special) {
+            this.boardGroup.remove(item.group);
+            const rebuilt = createFruitGroup(cell.fruit, cell.special);
+            rebuilt.position.copy(targetPos);
+            this.boardGroup.add(rebuilt);
+            item.group = rebuilt;
+            item.fruit = cell.fruit;
+            item.special = cell.special;
           }
+        } else {
+          // The logic created a fruit (e.g. a striped/bomb reward) but the mesh
+          // was never spawned — upsert it so the board never shows a hole.
+          const group = createFruitGroup(cell.fruit, cell.special);
+          group.position.copy(targetPos);
+          this.boardGroup.add(group);
+          this.fruitMeshes.set(cell.id, {
+            id: cell.id,
+            r,
+            c,
+            targetR: r,
+            targetC: c,
+            group,
+            fruit: cell.fruit,
+            special: cell.special,
+            animState: 'idle',
+            animProgress: 1,
+            startPos: targetPos.clone(),
+            targetPos: targetPos.clone(),
+          });
         }
+      }
+    }
+
+    // Drop meshes whose fruit no longer exists in the logical grid.
+    for (const [id, item] of this.fruitMeshes.entries()) {
+      if (!liveIds.has(id)) {
+        this.boardGroup.remove(item.group);
+        this.fruitMeshes.delete(id);
       }
     }
   }
@@ -795,15 +879,35 @@ export class GameScene {
           targetPos,
         });
       } else {
-        const item = this.fruitMeshes.get(drop.id);
-        if (item) {
-          item.animState = 'falling';
-          item.animProgress = 0;
-          item.startPos.copy(item.group.position);
-          item.targetPos.copy(targetPos);
-          item.targetR = drop.toR;
-          item.targetC = drop.toC;
+        let item = this.fruitMeshes.get(drop.id);
+        if (!item) {
+          // Mesh missing (freshly created special, or a recycled cell id): spawn it
+          // at the drop origin so it slides into place like every other fruit.
+          const group = createFruitGroup(drop.fruit, drop.special);
+          group.position.copy(startPos);
+          this.boardGroup.add(group);
+          item = {
+            id: drop.id,
+            r: drop.fromR,
+            c: drop.fromC,
+            targetR: drop.toR,
+            targetC: drop.toC,
+            group,
+            fruit: drop.fruit,
+            special: drop.special,
+            animState: 'falling',
+            animProgress: 0,
+            startPos: startPos.clone(),
+            targetPos: targetPos.clone(),
+          };
+          this.fruitMeshes.set(drop.id, item);
         }
+        item.animState = 'falling';
+        item.animProgress = 0;
+        item.startPos.copy(item.group.position);
+        item.targetPos.copy(targetPos);
+        item.targetR = drop.toR;
+        item.targetC = drop.toC;
       }
     }
 
@@ -826,6 +930,29 @@ export class GameScene {
   public setHint(cell: { r: number; c: number } | null) {
     this.hintCell = cell;
     this.hintTime = 0;
+  }
+
+  /**
+   * Diagnostics: how many fruit meshes the renderer currently holds.
+   * Used by the automated smoke test to detect "holes" on the board.
+   */
+  public getFruitMeshCount(): number {
+    return this.fruitMeshes.size;
+  }
+
+  /**
+   * Project a board cell to viewport coordinates. Used by the automated smoke
+   * test so it can perform a precise, deterministic drag instead of guessing.
+   */
+  public projectToScreen(
+    world: THREE.Vector3,
+    rect: { left: number; top: number; width: number; height: number }
+  ): { x: number; y: number } {
+    const projected = world.clone().project(this.camera);
+    return {
+      x: rect.left + ((projected.x + 1) / 2) * rect.width,
+      y: rect.top + ((1 - projected.y) / 2) * rect.height,
+    };
   }
 
   public clearSelection() {
@@ -853,59 +980,76 @@ export class GameScene {
   }
 
   // ================= INTERACTION =================
+  /** While a cascade is animating (or a modal is open) the board must not accept input. */
+  public setInputEnabled(enabled: boolean) {
+    this.inputEnabled = enabled;
+    if (!enabled) {
+      this.selectedCell = null;
+      this.isPointerDown = false;
+      this.dragStartPos = null;
+      this.dragStartCell = null;
+    }
+  }
+
+  private on<K extends keyof WindowEventMap>(
+    target: Window | HTMLElement,
+    type: K,
+    handler: (e: WindowEventMap[K]) => void,
+    options?: AddEventListenerOptions
+  ) {
+    const listener = handler as EventListener;
+    target.addEventListener(type, listener, options);
+    this.cleanupFns.push(() => target.removeEventListener(type, listener, options));
+  }
+
   private bindEvents() {
     const el = this.renderer.domElement;
 
     // Resize
-    window.addEventListener('resize', () => {
+    this.on(window, 'resize', () => {
       this.fitCameraToBoard();
     });
 
     // Mouse events
-    el.addEventListener('mousedown', (e) => {
-      this.handlePointerDown(e.clientX, e.clientY);
+    this.on(el, 'mousedown', (e) => {
+      this.handlePointerDown((e as MouseEvent).clientX, (e as MouseEvent).clientY);
     });
 
-    window.addEventListener('mousemove', (e) => {
-      if (this.isPointerDown && e.buttons === 0) {
+    this.on(window, 'mousemove', (e) => {
+      const me = e as MouseEvent;
+      if (this.isPointerDown && me.buttons === 0) {
         this.handlePointerUp();
         return;
       }
-      this.handlePointerMove(e.clientX, e.clientY);
+      this.handlePointerMove(me.clientX, me.clientY);
     });
 
-    window.addEventListener('mouseup', () => {
+    this.on(window, 'mouseup', () => {
       this.handlePointerUp();
     });
 
     // Touch events for mobile/tablet with scrolling prevention on the canvas
-    el.addEventListener(
-      'touchstart',
-      (e) => {
-        if (e.touches.length > 0) {
-          this.handlePointerDown(e.touches[0].clientX, e.touches[0].clientY);
-        }
-      },
-      { passive: true }
-    );
+    this.on(el, 'touchstart', (e) => {
+      const te = e as TouchEvent;
+      if (te.touches.length > 0) {
+        this.handlePointerDown(te.touches[0].clientX, te.touches[0].clientY);
+      }
+    }, { passive: true });
 
-    window.addEventListener(
-      'touchmove',
-      (e) => {
-        if (this.isPointerDown && e.touches.length > 0) {
-          this.handlePointerMove(e.touches[0].clientX, e.touches[0].clientY);
-          if (e.cancelable) {
-            e.preventDefault();
-          }
+    this.on(window, 'touchmove', (e) => {
+      const te = e as TouchEvent;
+      if (this.isPointerDown && te.touches.length > 0) {
+        this.handlePointerMove(te.touches[0].clientX, te.touches[0].clientY);
+        if (te.cancelable) {
+          te.preventDefault();
         }
-      },
-      { passive: false }
-    );
+      }
+    }, { passive: false });
 
-    window.addEventListener('touchend', () => {
+    this.on(window, 'touchend', () => {
       this.handlePointerUp();
     });
-    window.addEventListener('touchcancel', () => {
+    this.on(window, 'touchcancel', () => {
       this.handlePointerUp();
     });
   }
@@ -938,6 +1082,12 @@ export class GameScene {
   }
 
   private handlePointerDown(clientX: number, clientY: number) {
+    if (!this.inputEnabled) {
+      this.selectedCell = null;
+      this.isPointerDown = false;
+      return;
+    }
+
     this.isPointerDown = true;
     this.dragStartPos = { x: clientX, y: clientY };
 
@@ -992,14 +1142,15 @@ export class GameScene {
   }
 
   private handlePointerMove(clientX: number, clientY: number) {
+    if (!this.inputEnabled) return;
     if (!this.isPointerDown || !this.dragStartPos || !this.dragStartCell) return;
 
     const dx = clientX - this.dragStartPos.x;
     const dy = clientY - this.dragStartPos.y;
     const dist = Math.sqrt(dx * dx + dy * dy);
 
-    // Responsive swipe threshold: 12 pixels
-    if (dist > 12) {
+    // Swipe threshold: high enough that a sloppy click never swaps by accident.
+    if (dist > 16) {
       const { r, c } = this.dragStartCell;
       let targetR = r;
       let targetC = c;
@@ -1105,6 +1256,8 @@ export class GameScene {
 
   public dispose() {
     cancelAnimationFrame(this.frameId);
+    for (const cleanup of this.cleanupFns) cleanup();
+    this.cleanupFns = [];
     this.particleManager.clearAll();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement) {

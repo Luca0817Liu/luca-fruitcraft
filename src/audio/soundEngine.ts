@@ -13,7 +13,10 @@ class SoundEngine {
   private isBgmPlaying: boolean = false;
   private bgmTimer: number | null = null;
   private bgmTheme: string = 'spring';
+  private bgmStep: number = 0;
   private noiseNode: AudioNode | null = null;
+  /** Cached white-noise buffer, reused for every percussive hit. */
+  private noiseBuffer: AudioBuffer | null = null;
 
   constructor() {
     // AudioContext will be initialized on first user interaction
@@ -27,6 +30,27 @@ class SoundEngine {
     if (this.ctx.state === 'suspended') {
       this.ctx.resume();
     }
+  }
+
+  /**
+   * A one-second white-noise buffer.
+   *
+   * Percussion built from filtered noise sounds like a real drum or shaker;
+   * the same hit made from a square wave sounds like a cheap 8-bit bleep. This
+   * buffer is what makes the rhythm section feel warm instead of electronic.
+   */
+  private getNoiseBuffer(): AudioBuffer | null {
+    if (!this.ctx) return null;
+    if (this.noiseBuffer) return this.noiseBuffer;
+
+    const length = Math.floor(this.ctx.sampleRate * 0.5);
+    const buffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    this.noiseBuffer = buffer;
+    return buffer;
   }
 
   public setSoundVolume(vol: number) {
@@ -356,9 +380,20 @@ class SoundEngine {
     });
   }
 
-  /**
-   * Procedural Ambient BGM Loop
-   * Soft, continuous, meditative piano / chime pads and subtle pink noise breeze
+/**
+   * Procedural BGM Loop — bright & bouncy
+   *
+   * Design notes: an earlier attempt at a "folk" soundtrack used a bamboo
+   * flute voice with portamento slides, a band-passed sawtooth pluck and a
+   * square-wave clapper. Every one of those choices is a recipe for a cheap,
+   * grating 8-bit bleep. This version keeps only what sounds sweet:
+   *
+   *  - the melody is a pure sine with a soft attack (round, bell-like)
+   *  - the harmony is a triangle through a low-pass (no metallic partials)
+   *  - the drums are filtered white noise, which reads as a real shaker
+   *  - no pitch slides anywhere
+   *
+   * The result is a warm, cheerful loop that stays out of the way.
    */
   public startBGM(theme: string = 'spring') {
     this.bgmTheme = theme;
@@ -367,6 +402,7 @@ class SoundEngine {
     if (!this.ctx || this.isBgmPlaying) return;
 
     this.isBgmPlaying = true;
+    this.bgmStep = 0;
     this.scheduleNextBgmChord();
   }
 
@@ -378,52 +414,237 @@ class SoundEngine {
     }
   }
 
+  /**
+   * Per-theme musical material.
+   *
+   * `root` is the tonic, `scale` is the major pentatonic, `beatMs` the pulse
+   * and `phrase` the melodic contour that gives each theme its character.
+   */
+  private getThemeMusic(): {
+    root: number;
+    scale: number[];
+    beatMs: number;
+    phrase: number[];
+  } {
+    // 宫商角徵羽 — the pentatonic, which is both Chinese and universally happy.
+    const PENTATONIC = [0, 2, 4, 7, 9];
+
+    switch (this.bgmTheme) {
+      case 'ice':
+      case 'starlight':
+        return {
+          root: 523.25, // C5 — crystalline and light
+          scale: PENTATONIC,
+          beatMs: 250,
+          phrase: [0, 2, 4, 3, 2, 0, 1, 3, 4, 3, 1, 0],
+        };
+      case 'honey':
+      case 'sakura':
+        return {
+          root: 493.88, // B4 — warm and sweet
+          scale: PENTATONIC,
+          beatMs: 235,
+          phrase: [4, 3, 2, 3, 4, 4, 2, 1, 2, 3, 4, 3],
+        };
+      case 'portal':
+      case 'rainbow':
+        return {
+          root: 587.33, // D5 — sparkly
+          scale: PENTATONIC,
+          beatMs: 215,
+          phrase: [0, 4, 2, 4, 3, 1, 0, 2, 4, 3, 2, 1],
+        };
+      case 'cloud':
+        return {
+          root: 440.0, // A4 — soft and floating
+          scale: PENTATONIC,
+          beatMs: 265,
+          phrase: [2, 3, 4, 3, 2, 4, 3, 1, 2, 3, 4, 2],
+        };
+      case 'night':
+        return {
+          root: 392.0, // G4 — calm
+          scale: PENTATONIC,
+          beatMs: 280,
+          phrase: [0, 1, 2, 4, 3, 2, 1, 0, 2, 4, 3, 1],
+        };
+      case 'coral':
+        return {
+          root: 466.16, // A#4 — gentle sway
+          scale: PENTATONIC,
+          beatMs: 255,
+          phrase: [4, 3, 4, 2, 3, 2, 4, 3, 1, 2, 3, 4],
+        };
+      default:
+        // spring — the cheerful default
+        return {
+          root: 523.25, // C5
+          scale: PENTATONIC,
+          beatMs: 240,
+          phrase: [0, 2, 3, 4, 3, 2, 0, 1, 2, 4, 3, 2],
+        };
+    }
+  }
+
+  /**
+   * A single soft, round voice.
+   *
+   * `bell` is the pure-sine melody voice, `pad` the triangle harmony,
+   * `bass` the low root and `noise` the filtered-noise percussion.
+   */
+  private playBrightNote(
+    freq: number,
+    at: number,
+    duration: number,
+    volume: number,
+    flavor: 'bell' | 'pad' | 'bass' | 'noise'
+  ) {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+
+    if (flavor === 'noise') {
+      // A shaker: a burst of white noise through a high-pass, decaying fast.
+      const buffer = this.getNoiseBuffer();
+      if (!buffer) return;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+
+      const highPass = ctx.createBiquadFilter();
+      highPass.type = 'highpass';
+      highPass.frequency.setValueAtTime(5200, at);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(volume, at + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+
+      source.connect(highPass);
+      highPass.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(at);
+      source.stop(at + duration + 0.02);
+      return;
+    }
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+
+    if (flavor === 'bell') {
+      // Pure sine with a soft attack — round and sweet, no metallic partials.
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, at);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(4200, at);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(volume, at + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+    } else if (flavor === 'pad') {
+      // Triangle through a gentle low-pass: soft body without any buzz.
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, at);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1500, at);
+      filter.Q.setValueAtTime(0.5, at);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(volume, at + 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+    } else {
+      // Rounded low root — a gentle, warm bass.
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, at);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(700, at);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(volume, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+    }
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+
+    osc.start(at);
+    osc.stop(at + duration + 0.03);
+  }
+
   private scheduleNextBgmChord() {
     if (!this.isBgmPlaying || !this.musicEnabled || !this.ctx) return;
 
-    // Pick chords based on theme (C major, F major, Am, G for spring; softer ethereal chords for starlight/ice)
-    let chordFreqs = [261.63, 329.63, 392.0, 523.25]; // C maj
-    if (this.bgmTheme === 'ice' || this.bgmTheme === 'starlight') {
-      chordFreqs = [220.0, 261.63, 329.63, 440.0]; // Am
-    } else if (this.bgmTheme === 'honey' || this.bgmTheme === 'sakura') {
-      chordFreqs = [349.23, 440.0, 523.25, 659.25]; // F maj7
-    } else if (this.bgmTheme === 'cloud' || this.bgmTheme === 'rainbow') {
-      chordFreqs = [392.0, 493.88, 587.33, 783.99]; // G maj
+    const { root, scale, beatMs, phrase } = this.getThemeMusic();
+    const step = this.bgmStep++;
+    const t = this.ctx.currentTime;
+    const beat = beatMs / 1000;
+
+    const phraseIndex = step % phrase.length;
+    const degree = phrase[phraseIndex];
+    const melodyFreq = root * Math.pow(2, scale[degree % scale.length] / 12);
+
+    // --- Melody: the round bell voice ---
+    this.playBrightNote(melodyFreq, t, beat * 1.35, this.musicVolume * 0.075, 'bell');
+
+    // --- Harmony: a soft chord pad under the melody, refreshed every bar ---
+    if (step % 4 === 0) {
+      // An I–vi–IV–V style progression keeps the loop feeling forward-moving.
+      // These are scale *degrees*, so they have to be looked up in the scale to
+      // get a semitone offset — using the degree directly puts the chord
+      // outside the pentatonic and the harmony clashes with the melody.
+      const progression = [0, 3, 4, 2];
+      const chordDegree = degree % scale.length;
+      const chordRoot = scale[chordDegree];
+      const third = scale[(chordDegree + 2) % scale.length];
+      const fifth = scale[(chordDegree + 4) % scale.length];
+      const bassDegree = progression[(step / 4) % progression.length];
+
+      const bassFreq = (root / 2) * Math.pow(2, scale[bassDegree % scale.length] / 12);
+      this.playBrightNote(bassFreq, t, beat * 3.4, this.musicVolume * 0.05, 'bass');
+
+      this.playBrightNote(
+        root * Math.pow(2, chordRoot / 12),
+        t,
+        beat * 3.2,
+        this.musicVolume * 0.022,
+        'pad'
+      );
+      this.playBrightNote(
+        root * Math.pow(2, third / 12),
+        t,
+        beat * 3.2,
+        this.musicVolume * 0.016,
+        'pad'
+      );
+      this.playBrightNote(
+        root * Math.pow(2, fifth / 12),
+        t,
+        beat * 3.2,
+        this.musicVolume * 0.016,
+        'pad'
+      );
     }
 
-    const t = this.ctx.currentTime;
-    const dur = 4.2; // slow, relaxing breathing chord duration
+    // --- Rhythm: a light shaker on every beat plus a soft kick ---
+    this.playBrightNote(0, t, 0.055, this.musicVolume * 0.02, 'noise');
+    if (step % 4 === 0) {
+      // A rounded kick: a short sine drop, no click.
+      if (this.ctx) {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(110, t);
+        osc.frequency.exponentialRampToValueAtTime(58, t + 0.1);
+        gain.gain.setValueAtTime(this.musicVolume * 0.07, t);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.15);
+      }
+    }
 
-    chordFreqs.forEach((freq, idx) => {
-      if (!this.ctx) return;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      const filter = this.ctx.createBiquadFilter();
-
-      osc.type = idx % 2 === 0 ? 'sine' : 'triangle';
-      osc.frequency.setValueAtTime(freq, t);
-
-      // Low pass to keep it velvety and cozy
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(800, t);
-
-      const vol = this.musicVolume * 0.04;
-      gain.gain.setValueAtTime(0.0001, t);
-      gain.gain.linearRampToValueAtTime(vol, t + 1.2);
-      gain.gain.linearRampToValueAtTime(0.0001, t + dur);
-
-      osc.connect(filter);
-      filter.connect(gain);
-      gain.connect(this.ctx.destination);
-
-      osc.start(t);
-      osc.stop(t + dur);
-    });
-
-    // Schedule next chord
+    // Schedule the next beat.
     this.bgmTimer = window.setTimeout(() => {
       this.scheduleNextBgmChord();
-    }, 3800);
+    }, beatMs);
   }
 }
 

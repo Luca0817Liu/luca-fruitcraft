@@ -17,6 +17,7 @@ export const FRUIT_STICKER_INFO: Record<string, { name: string; desc: string; ic
 };
 
 const DEFAULT_SAVE: UserSaveData = {
+  mode: 'play',
   records: {},
   unlockedLevels: ['main_1'],
   stickers: {
@@ -58,6 +59,7 @@ export function loadSaveData(): UserSaveData {
     return {
       ...DEFAULT_SAVE,
       ...parsed,
+      mode: parsed.mode === 'cheat' ? 'cheat' : 'play',
       settings: { ...DEFAULT_SAVE.settings, ...(parsed.settings || {}) },
       unlockedBonuses: { ...DEFAULT_SAVE.unlockedBonuses, ...(parsed.unlockedBonuses || {}) },
     };

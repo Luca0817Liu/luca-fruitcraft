@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Test artifacts produced by scripts/e2e.mjs and scripts/progression.mjs
+scripts/*-screenshot.png
+scripts/e2e-cheat-mode.png

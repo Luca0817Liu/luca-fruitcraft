@@ -11,6 +11,7 @@ interface VictoryModalProps {
   juiceEarned: number;
   droppedSticker?: { name: string; icon: string };
   unlockedSecretLevelName?: string;
+  isCheat?: boolean;
   onNextLevel?: () => void;
   onRestart: () => void;
   onOpenLevelSelect: () => void;
@@ -25,6 +26,7 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
   juiceEarned,
   droppedSticker,
   unlockedSecretLevelName,
+  isCheat,
   onNextLevel,
   onRestart,
   onOpenLevelSelect,
@@ -56,6 +58,12 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
             <p className="text-xs text-slate-300 mb-4">
               {level.name} · 完美达成目标
             </p>
+
+            {isCheat && (
+              <div className="w-full mb-4 rounded-xl bg-purple-500/15 border border-purple-400/30 px-3 py-2 text-[11px] text-purple-200">
+                外挂模式 · 本局不计入星级与通关进度
+              </div>
+            )}
 
             {/* Secret Level Unlock Banner if triggered */}
             {unlockedSecretLevelName && (

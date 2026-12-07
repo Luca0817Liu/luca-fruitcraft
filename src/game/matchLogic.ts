@@ -16,9 +16,91 @@ export function getRandomFruit(exclude?: FruitType[]): FruitType {
   return choices[Math.floor(Math.random() * choices.length)];
 }
 
+/**
+ * ================= WEIGHTED FRUIT POOL =================
+ *
+ * The classic bug of this game: 8 fruit types are spawned at random, but a level
+ * asks the player to collect e.g. 15 bananas in 26 moves. Random spawning simply
+ * never delivers that many bananas, so the level is unwinnable no matter how well
+ * the player plays.
+ *
+ * The fix is a weighted pool: the fruit types a level asks for are far more
+ * likely to show up (and to be replenished by gravity), while the remaining types
+ * stay in the mix so the board still looks and plays like a real match-3.
+ *
+ * The pool is attached to a specific grid instance, so `applyGravityAndRefill`
+ * can keep using the same distribution when it refills the board.
+ */
+export type FruitWeights = Partial<Record<FruitType, number>>;
+
+const fruitPoolByGrid = new WeakMap<CellData[][], FruitWeights>();
+
+/** Attach (or replace) the weighted fruit pool used by this grid. */
+export function setFruitWeights(grid: CellData[][], weights: FruitWeights | undefined): void {
+  if (!weights) {
+    fruitPoolByGrid.delete(grid);
+    return;
+  }
+  fruitPoolByGrid.set(grid, weights);
+}
+
+export function getFruitWeights(grid: CellData[][]): FruitWeights | undefined {
+  return fruitPoolByGrid.get(grid);
+}
+
+/** Pick a fruit honouring the grid's weighted pool (and the 3-in-a-row guard). */
+function pickWeightedFruit(
+  grid: CellData[][],
+  weights: FruitWeights | undefined,
+  exclude: FruitType[]
+): FruitType {
+  if (!weights || Object.keys(weights).length === 0) {
+    return getRandomFruit(exclude.length > 0 ? exclude : undefined);
+  }
+
+  const entries = FRUIT_TYPES.filter((f) => !exclude.includes(f)).map(
+    (f) => [f, weights[f] ?? 1] as [FruitType, number]
+  );
+  const total = entries.reduce((sum, [, w]) => sum + Math.max(0, w), 0);
+  if (total <= 0) return getRandomFruit(exclude.length > 0 ? exclude : undefined);
+
+  let roll = Math.random() * total;
+  for (const [fruit, w] of entries) {
+    roll -= Math.max(0, w);
+    if (roll <= 0) return fruit;
+  }
+  return entries[entries.length - 1][0];
+}
+
+/**
+ * The rainbow fruit wipes *every* fruit of one colour off the board. On a board
+ * where that colour is common this removes half the grid in one move, which
+ * breaks both the pacing and the level objectives.
+ *
+ * Real match-3 games cap this. We cap the rainbow at a reasonable slice of the
+ * board, which keeps it the strongest special without making it a board wipe.
+ */
+export function getRainbowClearLimit(cellCount: number): number {
+  return Math.max(6, Math.floor(cellCount * 0.45));
+}
+
 let nextIdCounter = 1;
 export function makeCellId(): string {
   return `cell_${nextIdCounter++}_${Math.random().toString(36).substring(2, 7)}`;
+}
+
+/**
+ * Remove the fruit from a cell *and* give the cell a fresh id.
+ *
+ * The 3D scene keys its fruit meshes by cell id. If a cleared fruit keeps its
+ * id, the renderer still finds a (stale) mesh entry for that id and skips
+ * creating the new one — the board ends up showing a hole where a fruit should
+ * be. Always clearing the id keeps the mesh map in sync with the logic.
+ */
+export function clearCellFruit(cell: CellData): void {
+  cell.fruit = null;
+  cell.special = 'none';
+  cell.id = makeCellId();
 }
 
 /**
@@ -27,7 +109,8 @@ export function makeCellId(): string {
 export function createInitialGrid(
   rows: number,
   cols: number,
-  layoutTemplate?: (TileType | { tile: TileType; fruit?: FruitType; special?: SpecialType; honeyHp?: number; portalTarget?: { r: number; c: number } } | null)[][]
+  layoutTemplate?: (TileType | { tile: TileType; fruit?: FruitType; special?: SpecialType; honeyHp?: number; portalTarget?: { r: number; c: number } } | null)[][],
+  fruitWeights?: FruitWeights
 ): CellData[][] {
   const grid: CellData[][] = [];
 
@@ -79,7 +162,7 @@ export function createInitialGrid(
         forbidden.push(grid[r - 1][c].fruit as FruitType);
       }
 
-      const fruit = preFruit || getRandomFruit(forbidden);
+      const fruit = preFruit || pickWeightedFruit(grid, fruitWeights, forbidden);
 
       row.push({
         id: makeCellId(),
@@ -94,6 +177,8 @@ export function createInitialGrid(
     }
     grid.push(row);
   }
+
+  if (fruitWeights) setFruitWeights(grid, fruitWeights);
 
   return grid;
 }
@@ -302,15 +387,23 @@ export function getSpecialExplosionCells(
     for (let c = 0; c < cols; c++) add(triggerR, c);
     for (let r = 0; r < rows; r++) add(r, triggerC);
   } else if (specialType === 'rainbow') {
-    // Clear all instances of partner fruit across entire board
+    // Clear every instance of the partner fruit — capped so the rainbow stays
+    // the strongest special instead of wiping half the board.
     const targetFruit = partnerFruit || getRandomFruit();
+    const matches: { r: number; c: number }[] = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        if (grid[r][c].fruit === targetFruit) {
-          add(r, c);
-        }
+        if (grid[r][c].fruit === targetFruit) matches.push({ r, c });
       }
     }
+    const limit = getRainbowClearLimit(rows * cols);
+    // Prefer cells close to the trigger so the effect reads as a local blast.
+    matches.sort((a, b) => {
+      const da = Math.abs(a.r - triggerR) + Math.abs(a.c - triggerC);
+      const db = Math.abs(b.r - triggerR) + Math.abs(b.c - triggerC);
+      return da - db;
+    });
+    for (const pt of matches.slice(0, limit)) add(pt.r, pt.c);
     add(triggerR, triggerC);
   }
 
@@ -344,10 +437,12 @@ export function getSpecialComboExplosion(
     }
   }
 
-  // Rainbow + Rainbow: clears the entire board
+  // Rainbow + Rainbow: a massive, board-wide blast. Capped so it stays a
+  // spectacular payoff instead of erasing the entire level in one move.
   if (s1 === 'rainbow' && s2 === 'rainbow') {
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
+    const limit = getRainbowClearLimit(rows * cols) * 2;
+    for (let r = 0; r < rows && result.length < limit; r++) {
+      for (let c = 0; c < cols && result.length < limit; c++) {
         add(r, c);
       }
     }
@@ -358,9 +453,10 @@ export function getSpecialComboExplosion(
   if (s1 === 'rainbow' || s2 === 'rainbow') {
     const specialPartner = s1 === 'rainbow' ? s2 : s1;
     const normalPartner = (s1 === 'rainbow' ? grid[r2][c2].fruit : grid[r1][c1].fruit) || getRandomFruit();
+    const limit = getRainbowClearLimit(rows * cols) * 2;
 
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < rows && result.length < limit; r++) {
+      for (let c = 0; c < cols && result.length < limit; c++) {
         if (grid[r][c].fruit === normalPartner) {
           if (specialPartner === 'bomb') {
             for (let dr = -1; dr <= 1; dr++) {
@@ -375,6 +471,29 @@ export function getSpecialComboExplosion(
     }
     add(r1, c1);
     add(r2, c2);
+    return result;
+  }
+
+  // Cross lasers combos (T/L special + anything)
+  if (s1 === 'cross' || s2 === 'cross') {
+    const other = s1 === 'cross' ? s2 : s1;
+    const midR = Math.round((r1 + r2) / 2);
+    const midC = Math.round((c1 + c2) / 2);
+
+    if (other === 'bomb') {
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) add(midR + dr, midC + dc);
+      }
+      return result;
+    }
+
+    // cross + cross / striped: three rows + three columns
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let c = 0; c < cols; c++) add(midR + dr, c);
+    }
+    for (let dc = -1; dc <= 1; dc++) {
+      for (let r = 0; r < rows; r++) add(r, midC + dc);
+    }
     return result;
   }
 
@@ -420,7 +539,9 @@ export function getSpecialComboExplosion(
 }
 
 /**
- * Damage neighboring obstacles (ice & honey) around matched cells
+ * Damage ice & honey on the cleared cells themselves and on their direct neighbors.
+ * (Clearing a fruit that sits on ice now breaks that ice — previously only neighbors were hit,
+ * which made ice levels feel impossible to finish.)
  */
 export function damageNeighborObstacles(
   grid: CellData[][],
@@ -433,6 +554,7 @@ export function damageNeighborObstacles(
   const checked = new Set<string>();
 
   const directions = [
+    { dr: 0, dc: 0 },
     { dr: -1, dc: 0 },
     { dr: 1, dc: 0 },
     { dr: 0, dc: -1 },
@@ -467,6 +589,71 @@ export function damageNeighborObstacles(
   }
 
   return { damagedIce, damagedHoney };
+}
+
+/**
+ * Walk a set of cells that are about to be cleared and chain-detonate every special
+ * fruit found inside it. This is what makes striped / bomb / cross / rainbow fruits
+ * actually useful when the player matches them instead of swapping them directly.
+ *
+ * The chain is deliberately bounded: without a limit, a dense board where one
+ * detonation lands next to another special produces an unbounded reaction that
+ * clears half the board in a single turn.
+ */
+export function expandSpecialChain(
+  grid: CellData[][],
+  initial: { r: number; c: number }[],
+  rainbowPartner?: FruitType | null,
+  maxDetonations = 4
+): { r: number; c: number }[] {
+  const rows = grid.length;
+  const cols = grid[0].length;
+  const result = new Map<string, { r: number; c: number }>();
+  const queue: { r: number; c: number }[] = [];
+  const activated = new Set<string>();
+
+  const push = (r: number, c: number) => {
+    if (r < 0 || r >= rows || c < 0 || c >= cols) return;
+    if (grid[r][c].tile === 'empty') return;
+    const key = `${r}_${c}`;
+    if (!result.has(key)) {
+      result.set(key, { r, c });
+      queue.push({ r, c });
+    }
+  };
+
+  for (const pt of initial) push(pt.r, pt.c);
+
+  let detonations = 0;
+
+  while (queue.length > 0) {
+    const { r, c } = queue.shift()!;
+    const cell = grid[r][c];
+    if (!cell.fruit || cell.special === 'none') continue;
+    const key = `${r}_${c}`;
+    if (activated.has(key)) continue;
+    if (detonations >= maxDetonations) continue;
+    activated.add(key);
+    detonations += 1;
+
+    const partner = cell.special === 'rainbow' ? rainbowPartner ?? cell.fruit : cell.fruit;
+    const blast = getSpecialExplosionCells(grid, r, c, cell.special, partner);
+    for (const pt of blast) push(pt.r, pt.c);
+  }
+
+  return Array.from(result.values());
+}
+
+/**
+ * Shuffle until the board has at least one legal move and no free 3-in-a-row.
+ */
+export function ensurePlayable(grid: CellData[][]): void {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const hasMove = hasPossibleMove(grid) !== null;
+    const hasMatch = findMatches(grid).length > 0;
+    if (hasMove && !hasMatch) return;
+    shuffleBoard(grid);
+  }
 }
 
 /**
@@ -505,13 +692,15 @@ export function applyGravityAndRefill(grid: CellData[][]): DropAnimation[] {
             break;
           }
           if (sourceCell.fruit !== null) {
-            // Transfer fruit down
+            // Transfer fruit down. The fruit keeps its id so the renderer can
+            // animate the same mesh falling; the vacated cell gets a fresh id.
+            const movedId = sourceCell.id;
             grid[r][c].fruit = sourceCell.fruit;
             grid[r][c].special = sourceCell.special;
-            grid[r][c].id = sourceCell.id;
+            grid[r][c].id = movedId;
 
             drops.push({
-              id: sourceCell.id,
+              id: movedId,
               fromR: sourceR,
               fromC: c,
               toR: r,
@@ -523,6 +712,7 @@ export function applyGravityAndRefill(grid: CellData[][]): DropAnimation[] {
 
             sourceCell.fruit = null;
             sourceCell.special = 'none';
+            sourceCell.id = makeCellId();
             found = true;
             break;
           }
@@ -554,6 +744,7 @@ export function applyGravityAndRefill(grid: CellData[][]): DropAnimation[] {
 
                   pCell.fruit = null;
                   pCell.special = 'none';
+                  pCell.id = makeCellId();
                   found = true;
                   break;
                 }
@@ -567,11 +758,12 @@ export function applyGravityAndRefill(grid: CellData[][]): DropAnimation[] {
   }
 
   // Refill top empty cells with fresh fruits
+  const weights = getFruitWeights(grid);
   for (let c = 0; c < cols; c++) {
     for (let r = 0; r < rows; r++) {
       const cell = grid[r][c];
       if (cell.tile !== 'empty' && cell.tile !== 'honey' && cell.fruit === null) {
-        const newFruit = getRandomFruit();
+        const newFruit = pickWeightedFruit(grid, weights, []);
         const newId = makeCellId();
         cell.fruit = newFruit;
         cell.special = 'none';
@@ -623,6 +815,100 @@ export function hasPossibleMove(grid: CellData[][]): { r1: number; c1: number; r
   }
 
   return null;
+}
+
+/**
+ * Find a legal swap that actively works towards the level objectives.
+ *
+ * The plain "find any move" hint is technically correct but useless for a
+ * player who has to collect 12 strawberries: it points at a swap that clears
+ * three apples while the strawberry counter stays put. This ranks the legal
+ * moves by how much they advance the objective so the hint is actually
+ * actionable.
+ */
+export function findObjectiveMove(
+  grid: CellData[][],
+  targets: { type: string; fruitType?: string; currentCount: number; targetCount: number }[]
+): { r1: number; c1: number; r2: number; c2: number } | null {
+  const rows = grid.length;
+  const cols = grid[0].length;
+
+  const wantsFruit = new Set(
+    targets
+      .filter((t) => t.type === 'fruit' && t.fruitType && t.currentCount < t.targetCount)
+      .map((t) => t.fruitType as string)
+  );
+  const wantsIce = targets.some((t) => t.type === 'ice' && t.currentCount < t.targetCount);
+  const wantsHoney = targets.some((t) => t.type === 'honey' && t.currentCount < t.targetCount);
+
+  if (wantsFruit.size === 0 && !wantsIce && !wantsHoney) {
+    return hasPossibleMove(grid);
+  }
+
+  let best: { r1: number; c1: number; r2: number; c2: number } | null = null;
+  let bestScore = 0;
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const current = grid[r][c];
+      if (!current.fruit || current.tile === 'empty' || current.tile === 'honey') continue;
+
+      const neighbours = [
+        { r, c: c + 1 },
+        { r: r + 1, c },
+      ];
+
+      for (const n of neighbours) {
+        if (n.r >= rows || n.c >= cols) continue;
+        const other = grid[n.r][n.c];
+        if (!other.fruit || other.tile === 'empty' || other.tile === 'honey') continue;
+
+        // Score the candidate swap without keeping the change.
+        const swappedFruit: FruitType | null = current.fruit;
+        const swappedSpecial: SpecialType = current.special;
+        current.fruit = other.fruit;
+        current.special = other.special;
+        other.fruit = swappedFruit;
+        other.special = swappedSpecial;
+
+        const matches = findMatches(grid);
+        let score = 0;
+        for (const group of matches) {
+          if (wantsFruit.has(group.fruit)) score += group.cells.length * 10;
+          else score += group.cells.length;
+          if (group.specialProduced) score += 4;
+          for (const pt of group.cells) {
+            const tile = grid[pt.r][pt.c].tile;
+            if (wantsIce && (tile === 'ice1' || tile === 'ice2')) score += 6;
+            if (wantsHoney) {
+              const around = [
+                [pt.r - 1, pt.c],
+                [pt.r + 1, pt.c],
+                [pt.r, pt.c - 1],
+                [pt.r, pt.c + 1],
+              ];
+              for (const [nr, nc] of around) {
+                if (grid[nr]?.[nc]?.tile === 'honey') score += 6;
+              }
+            }
+          }
+        }
+
+        // Restore.
+        other.fruit = current.fruit;
+        other.special = current.special;
+        current.fruit = swappedFruit;
+        current.special = swappedSpecial;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = { r1: r, c1: c, r2: n.r, c2: n.c };
+        }
+      }
+    }
+  }
+
+  return best ?? hasPossibleMove(grid);
 }
 
 function testSwap(grid: CellData[][], r1: number, c1: number, r2: number, c2: number): boolean {

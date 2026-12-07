@@ -133,7 +133,7 @@ export const CheatsDock: React.FC<CheatsDockProps> = ({
   ];
 
   return (
-    <div className="absolute top-12 left-2 z-30 pointer-events-auto flex flex-col items-start gap-1.5 select-none max-w-[96vw]">
+    <div className="absolute top-2 left-[268px] z-30 pointer-events-auto flex flex-col items-start gap-1.5 select-none max-w-[calc(100vw-280px)]">
       {/* Prominent Quick-Action Cheat Ribbon (Always visible & direct 1-click) */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-900/90 backdrop-blur-md border border-purple-500/40 rounded-2xl shadow-xl">
         {/* Toggle Menu Button */}

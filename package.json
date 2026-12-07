@@ -8,7 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "balance": "tsx scripts/simulate.ts",
+    "audio": "tsx scripts/audioCheck.ts",
+    "audio:live": "node scripts/audioLive.mjs",
+    "verify": "npm run lint && npm run build && npm run balance && npm run audio"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -29,7 +33,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "playwright-core": "^1.56.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

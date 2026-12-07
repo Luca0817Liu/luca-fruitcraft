@@ -27,6 +27,9 @@ export type TileType =
 
 export type BoardSkin = 'wood' | 'ice' | 'sakura' | 'starlight' | 'coral';
 
+/** 'play' = 玩家亲手闯关（默认），'cheat' = 外挂解压乐园（不计战绩） */
+export type GameMode = 'play' | 'cheat';
+
 export type ThemeType =
   | 'spring'
   | 'ice'
@@ -100,6 +103,11 @@ export interface LevelRecord {
 }
 
 export interface UserSaveData {
+  /**
+   * Last selected mode. Kept in the save file for reference only — the game
+   * always boots into 闯关 mode and the cheat sandbox is opt-in per session.
+   */
+  mode: GameMode;
   records: Record<string, LevelRecord>;
   unlockedLevels: string[];
   stickers: Record<string, number>;

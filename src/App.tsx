@@ -1,32 +1,30 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import { GameScene } from './three/GameScene';
-import {
-  ALL_LEVELS,
-} from './game/levels';
+import { ALL_LEVELS } from './game/levels';
 import {
   CellData,
   FruitType,
   SpecialType,
   LevelConfig,
+  LevelTarget,
   UserSaveData,
   BoardSkin,
+  GameMode,
 } from './types/game';
 import {
   createInitialGrid,
   findMatches,
-  getSpecialExplosionCells,
-  getSpecialComboExplosion,
-  damageNeighborObstacles,
+  findObjectiveMove,
   applyGravityAndRefill,
+  clearCellFruit,
   hasPossibleMove,
   shuffleBoard,
+  setFruitWeights,
   FRUIT_TYPES,
 } from './game/matchLogic';
-import {
-  loadSaveData,
-  saveSaveData,
-  FRUIT_STICKER_INFO,
-} from './game/storage';
+import { levelFruitWeights, levelOpeningFruitCounts, seedObjectiveFruits } from './game/levelBalance';
+import { prepareBoard, resolveTurn, TurnStep } from './game/turnEngine';
+import { loadSaveData, saveSaveData, FRUIT_STICKER_INFO } from './game/storage';
 import { sound } from './audio/soundEngine';
 
 // Components
@@ -40,27 +38,82 @@ import { SettingsModal } from './components/SettingsModal';
 import { SecretUnlockToast } from './components/SecretUnlockToast';
 import { ManualModal } from './components/ManualModal';
 import { CheatsDock } from './components/CheatsDock';
+import { ModePanel } from './components/ModePanel';
+import { PlayTutorialModal } from './components/PlayTutorialModal';
+import { LevelIntroToast } from './components/LevelIntroToast';
+
+const TUTORIAL_KEY = 'fruitcraft_play_tutorial_seen_v1';
+
+/** Apply one cascade step to the running level objectives. */
+function applyStepToTargets(
+  list: LevelTarget[],
+  step: TurnStep,
+  runningScore: number
+): LevelTarget[] {
+  return list.map((target) => {
+    if (target.type === 'fruit' && target.fruitType) {
+      const gained = step.cleared.filter((c) => c.fruit === target.fruitType).length;
+      return gained > 0
+        ? { ...target, currentCount: target.currentCount + gained }
+        : target;
+    }
+    if (target.type === 'ice') {
+      return step.ice.length > 0
+        ? { ...target, currentCount: target.currentCount + step.ice.length }
+        : target;
+    }
+    if (target.type === 'honey') {
+      const destroyed = step.honey.filter((h) => h.destroyed).length;
+      return destroyed > 0
+        ? { ...target, currentCount: target.currentCount + destroyed }
+        : target;
+    }
+    if (target.type === 'score') {
+      return { ...target, currentCount: runningScore };
+    }
+    return target;
+  });
+}
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<GameScene | null>(null);
+  const handlersRef = useRef<{
+    onSwapAttempt: (r1: number, c1: number, r2: number, c2: number) => void;
+    onCellClick: (r: number, c: number) => boolean;
+  }>({ onSwapAttempt: () => {}, onCellClick: () => false });
+  const busyRef = useRef(false);
+  const gameOverRef = useRef(false);
+  const hintTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   // Persistence State
   const [saveData, setSaveData] = useState<UserSaveData>(loadSaveData);
 
+  // Game mode: player-controlled progression vs. cheat sandbox.
+  // The game always starts in player mode — the cheat sandbox is opt-in from
+  // the side panel, so nobody can accidentally play a "cheated" run.
+  const [mode, setMode] = useState<GameMode>('play');
+
   // Active Level State
   const [currentLevelId, setCurrentLevelId] = useState<string>('main_1');
-  const currentLevel = ALL_LEVELS.find((l) => l.id === currentLevelId) || ALL_LEVELS[0];
+  const currentLevel =
+    ALL_LEVELS.find((l) => l.id === currentLevelId) || ALL_LEVELS[0];
 
   // In-Game Grid & Stats
   const [grid, setGrid] = useState<CellData[][]>([]);
   const [movesLeft, setMovesLeft] = useState<number>(currentLevel.moves);
-  const [targets, setTargets] = useState(currentLevel.targets.map((t) => ({ ...t, currentCount: 0 })));
+  const [targets, setTargets] = useState<LevelTarget[]>(
+    currentLevel.targets.map((t) => ({ ...t, currentCount: 0 }))
+  );
   const [score, setScore] = useState<number>(0);
   const [combo, setCombo] = useState<number>(0);
   const [isLocked, setIsLocked] = useState<boolean>(false);
+  const [turnCount, setTurnCount] = useState<number>(0);
+  const [introLevelId, setIntroLevelId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
-  // Super Cheats & Boosters State (30 God Privileges)
+  // Cheats & Boosters State
   const [isHammerActive, setIsHammerActive] = useState<boolean>(false);
   const [isFreeSwapActive, setIsFreeSwapActive] = useState<boolean>(false);
   const [isTeleportSwapActive, setIsTeleportSwapActive] = useState<boolean>(false);
@@ -81,6 +134,14 @@ export default function App() {
   });
 
   // UI Modals
+  const [isModePanelOpen, setIsModePanelOpen] = useState<boolean>(false);
+  const [isTutorialOpen, setIsTutorialOpen] = useState<boolean>(() => {
+    try {
+      return !localStorage.getItem(TUTORIAL_KEY);
+    } catch {
+      return true;
+    }
+  });
   const [isLevelSelectOpen, setIsLevelSelectOpen] = useState(false);
   const [isStickerBookOpen, setIsStickerBookOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -95,16 +156,34 @@ export default function App() {
     juiceEarned: number;
     droppedSticker?: { name: string; icon: string };
     unlockedSecretLevelName?: string;
+    isCheat?: boolean;
   } | null>(null);
 
-  // Save changes to localStorage whenever saveData updates
-  const updateSave = useCallback((updater: (prev: UserSaveData) => UserSaveData) => {
-    setSaveData((prev) => {
-      const next = updater(prev);
-      saveSaveData(next);
-      return next;
-    });
+  const isAnyModalOpen =
+    isTutorialOpen ||
+    isLevelSelectOpen ||
+    isStickerBookOpen ||
+    isSettingsOpen ||
+    isManualOpen ||
+    Boolean(victoryModal?.isOpen);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 1900);
   }, []);
+
+  // Save changes to localStorage whenever saveData updates
+  const updateSave = useCallback(
+    (updater: (prev: UserSaveData) => UserSaveData) => {
+      setSaveData((prev) => {
+        const next = updater(prev);
+        saveSaveData(next);
+        return next;
+      });
+    },
+    []
+  );
 
   // Unlock secret level helper
   const unlockSecretLevel = useCallback((secretId: string) => {
@@ -125,50 +204,69 @@ export default function App() {
   }, []);
 
   // Initialize or Reset Level
-  const initLevel = useCallback((level: LevelConfig, skinOverride?: BoardSkin) => {
-    const skin = skinOverride || saveData.activeSkin || level.boardSkin || 'wood';
-    const newGrid = createInitialGrid(level.rows, level.cols, level.initialBoard);
+  const initLevel = useCallback(
+    (level: LevelConfig, skinOverride?: BoardSkin) => {
+      const skin = skinOverride || saveData.activeSkin || level.boardSkin || 'wood';
 
-    setGrid(newGrid);
-    setMovesLeft(level.moves);
-    setTargets(level.targets.map((t) => ({ ...t, currentCount: 0 })));
-    setScore(0);
-    setCombo(0);
-    setIsLocked(false);
-    setVictoryModal(null);
+      // Weight the fruit pool towards the level objectives so a target like
+      // "15 bananas in 26 moves" is actually achievable by a human player.
+      const weights = levelFruitWeights(level);
+      const newGrid = createInitialGrid(level.rows, level.cols, level.initialBoard, weights);
+      setFruitWeights(newGrid, weights);
+      seedObjectiveFruits(newGrid, levelOpeningFruitCounts(level), weights);
+      prepareBoard(newGrid);
 
-    // Reset session trackers
-    sessionStatsRef.current = {
-      honeySmashed: 0,
-      maxCombo: 0,
-      usedPortal: false,
-      rainbowCreated: false,
-      bombCreated: false,
-      watermelonMatchedInIce: false,
-    };
+      busyRef.current = false;
+      gameOverRef.current = false;
 
-    // Sync 3D Scene
-    if (sceneRef.current) {
-      sceneRef.current.syncGrid(newGrid, level.theme, skin);
-    }
+      setGrid(newGrid);
+      setMovesLeft(level.moves);
+      setTargets(level.targets.map((t) => ({ ...t, currentCount: 0 })));
+      setScore(0);
+      setCombo(0);
+      setIsLocked(false);
+      setVictoryModal(null);
+      setTurnCount(0);
+      setIntroLevelId(level.id);
 
-    // Play themed BGM
-    sound.startBGM(level.theme);
-  }, [saveData.activeSkin]);
+      // Reset session trackers
+      sessionStatsRef.current = {
+        honeySmashed: 0,
+        maxCombo: 0,
+        usedPortal: false,
+        rainbowCreated: false,
+        bombCreated: false,
+        watermelonMatchedInIce: false,
+      };
+
+      // Sync 3D Scene
+      if (sceneRef.current) {
+        sceneRef.current.syncGrid(newGrid, level.theme, skin);
+        sceneRef.current.clearSelection();
+      }
+
+      // Play themed BGM
+      sound.startBGM(level.theme);
+    },
+    [saveData.activeSkin]
+  );
 
   // Mount 3D Three.js Scene
   useEffect(() => {
     if (!mountRef.current) return;
 
     const scene = new GameScene(mountRef.current, {
+      // Always delegate through the latest-ref bridge: the scene lives for the whole
+      // session, while React handlers are re-created every render. Without this the
+      // board used the *first* render's empty grid and player swaps silently did nothing.
       onSwapAttempt: (r1, c1, r2, c2) => {
-        handlePlayerSwap(r1, c1, r2, c2);
+        handlersRef.current.onSwapAttempt(r1, c1, r2, c2);
       },
       onSelectCell: () => {
         sound.playSwap();
       },
       onCellClick: (r, c) => {
-        return handleDirectCellClick(r, c);
+        return handlersRef.current.onCellClick(r, c);
       },
     });
 
@@ -185,6 +283,7 @@ export default function App() {
       sceneRef.current = null;
       sound.stopBGM();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Sync teleport swap state to scene
@@ -194,18 +293,80 @@ export default function App() {
     }
   }, [isTeleportSwapActive]);
 
-  // Level switch effect
-  const handleSelectLevel = (levelId: string) => {
-    setCurrentLevelId(levelId);
-    const targetLvl = ALL_LEVELS.find((l) => l.id === levelId) || ALL_LEVELS[0];
-    initLevel(targetLvl);
-  };
+  // Diagnostics hook for the automated smoke test: lets it compare the number
+  // of fruits the logic thinks are on the board with the number of meshes the
+  // renderer actually holds. A mismatch means a hole is visible to the player.
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__fruitcraft = {
+      getFruitCount: () => grid.reduce((n, row) => n + row.filter((c) => c.fruit).length, 0),
+      getMeshCount: () => sceneRef.current?.getFruitMeshCount() ?? -1,
+      getGrid: () => grid,
+      getState: () => ({ movesLeft, score, targets, mode, levelId: currentLevelId }),
+      getLevelMoves: () => currentLevel.moves,
+      /** A legal swap the test can turn into a real drag on the canvas. */
+      findLegalSwap: () => {
+        const move = hasPossibleMove(grid);
+        return move ? { ...move } : null;
+      },
+      /** A legal swap that advances the level objective — what a player aims for. */
+      findObjectiveSwap: () => {
+        const move = findObjectiveMove(grid, targets);
+        return move ? { ...move } : null;
+      },
+      /** Screen position of a board cell, so the test can drag precisely. */
+      cellToScreen: (r: number, c: number) => {
+        const el = sceneRef.current;
+        if (!el) return null;
+        const canvas = document.querySelector('canvas');
+        if (!canvas) return null;
+        const rect = canvas.getBoundingClientRect();
+        const world = el.cellToWorldPos(r, c);
+        const projected = el.projectToScreen(world, rect);
+        return projected;
+      },
+    };
+  }, [grid, movesLeft, score, targets, mode, currentLevelId]);
 
-  // Keyboard shortcut: P to pause / open settings
+  // Board accepts input only when the turn is settled and no overlay is up.
+  useEffect(() => {
+    const canPlay =
+      !isLocked &&
+      !isAnyModalOpen &&
+      !isAutoPlayActive &&
+      !isTurboAutoPlay &&
+      (movesLeft > 0 || isInfiniteMoves);
+    sceneRef.current?.setInputEnabled(canPlay);
+  }, [
+    isLocked,
+    isAnyModalOpen,
+    isAutoPlayActive,
+    isTurboAutoPlay,
+    movesLeft,
+    isInfiniteMoves,
+  ]);
+
+  // Level switch
+  const handleSelectLevel = useCallback(
+    (levelId: string) => {
+      setCurrentLevelId(levelId);
+      const targetLvl = ALL_LEVELS.find((l) => l.id === levelId) || ALL_LEVELS[0];
+      initLevel(targetLvl);
+    },
+    [initLevel]
+  );
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'p' || e.key === 'P') {
         setIsSettingsOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setIsModePanelOpen(false);
+        setIsTutorialOpen(false);
+        setIsManualOpen(false);
+        setIsSettingsOpen(false);
+        setIsLevelSelectOpen(false);
+        setIsStickerBookOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -213,100 +374,115 @@ export default function App() {
   }, []);
 
   // Check Win/Loss conditions
-  const checkGameEnd = useCallback((currentTargets: typeof targets, remainingMoves: number, currentScore: number) => {
-    const isWin = currentTargets.every((t) => t.currentCount >= t.targetCount);
+  const checkGameEnd = useCallback(
+    (currentTargets: LevelTarget[], remainingMoves: number, currentScore: number) => {
+      if (gameOverRef.current) return;
+      const isWin = currentTargets.every((t) => t.currentCount >= t.targetCount);
+      const countsForProgress = mode === 'play';
 
-    if (isWin) {
-      sound.playVictory();
-      // Calculate Stars: 3 stars if >= 6 moves left; 2 stars if >= 2 moves left; else 1 star
-      let stars = 1;
-      if (remainingMoves >= 6) stars = 3;
-      else if (remainingMoves >= 2) stars = 2;
+      if (isWin) {
+        gameOverRef.current = true;
+        sound.playVictory();
+        // 3 stars with >= 6 moves left, 2 stars with >= 2, otherwise 1
+        let stars = 1;
+        if (remainingMoves >= 6) stars = 3;
+        else if (remainingMoves >= 2) stars = 2;
 
-      const juiceEarned = 20 + remainingMoves * 5 + stars * 10;
+        const juiceEarned = countsForProgress ? 20 + remainingMoves * 5 + stars * 10 : 0;
 
-      // Pick a random fruit sticker drop
-      const fruitKeys = FRUIT_TYPES;
-      const pickedFruit = fruitKeys[Math.floor(Math.random() * fruitKeys.length)];
-      const stickerInfo = FRUIT_STICKER_INFO[pickedFruit];
+        // Random fruit sticker drop (only for honest runs)
+        const pickedFruit = FRUIT_TYPES[Math.floor(Math.random() * FRUIT_TYPES.length)];
+        const stickerInfo = FRUIT_STICKER_INFO[pickedFruit];
 
-      // Check if unlocked secret realms:
-      let unlockedSecret: string | undefined = undefined;
+        const mainLevels = ALL_LEVELS.filter((l) => l.category === 'main');
+        const currentIndex = mainLevels.findIndex((l) => l.id === currentLevel.id);
+        const nextMainId =
+          currentIndex !== -1 && currentIndex + 1 < mainLevels.length
+            ? mainLevels[currentIndex + 1].id
+            : undefined;
 
-      // Secret 1: 春日果园剩余 8 步以上通关 -> 星光浅滩
-      if (currentLevel.id === 'main_1' && remainingMoves >= 8) {
-        unlockSecretLevel('hidden_starlight');
-        unlockedSecret = '星光浅滩';
-      }
+        let unlockedSecret: string | undefined;
 
-      // Check mainline progress to unlock next main level
-      const mainLevels = ALL_LEVELS.filter((l) => l.category === 'main');
-      const currentIndex = mainLevels.findIndex((l) => l.id === currentLevel.id);
-      let nextMainId: string | undefined = undefined;
-      if (currentIndex !== -1 && currentIndex + 1 < mainLevels.length) {
-        nextMainId = mainLevels[currentIndex + 1].id;
-      }
+        if (countsForProgress) {
+          if (currentLevel.id === 'main_1' && remainingMoves >= 8) {
+            unlockSecretLevel('hidden_starlight');
+            unlockedSecret = '星光浅滩';
+          }
 
-      updateSave((prev) => {
-        const prevRec = prev.records[currentLevel.id] || { stars: 0, highScore: 0, completed: false };
-        const newRecords = {
-          ...prev.records,
-          [currentLevel.id]: {
-            stars: Math.max(prevRec.stars, stars),
-            highScore: Math.max(prevRec.highScore, currentScore),
-            completed: true,
-          },
-        };
+          const allMainThreeStars = mainLevels.every((l) => {
+            if (l.id === currentLevel.id) return stars >= 3;
+            return (saveData.records[l.id]?.stars ?? 0) >= 3;
+          });
+          if (allMainThreeStars && !saveData.unlockedLevels.includes('hidden_rainbow')) {
+            unlockedSecret = '彩虹秘境终极关';
+          }
 
-        const newUnlockedLevels = [...prev.unlockedLevels];
-        if (nextMainId && !newUnlockedLevels.includes(nextMainId)) {
-          newUnlockedLevels.push(nextMainId);
+          updateSave((prev) => {
+            const prevRec = prev.records[currentLevel.id] || {
+              stars: 0,
+              highScore: 0,
+              completed: false,
+            };
+            const newRecords = {
+              ...prev.records,
+              [currentLevel.id]: {
+                stars: Math.max(prevRec.stars, stars),
+                highScore: Math.max(prevRec.highScore, currentScore),
+                completed: true,
+              },
+            };
+
+            const newUnlockedLevels = [...prev.unlockedLevels];
+            const pushUnique = (id: string) => {
+              if (!newUnlockedLevels.includes(id)) newUnlockedLevels.push(id);
+            };
+            if (nextMainId) pushUnique(nextMainId);
+            if (allMainThreeStars) pushUnique('hidden_rainbow');
+
+            return {
+              ...prev,
+              records: newRecords,
+              unlockedLevels: newUnlockedLevels,
+              stickers: {
+                ...prev.stickers,
+                [pickedFruit]: (prev.stickers[pickedFruit] || 0) + 1,
+              },
+              totalJuice: prev.totalJuice + juiceEarned,
+            };
+          });
         }
 
-        // Check if all 5 main levels are 3-starred -> unlock Rainbow Wonderland!
-        const allMainThreeStars = mainLevels.every((l) => (newRecords[l.id]?.stars || 0) >= 3);
-        if (allMainThreeStars && !newUnlockedLevels.includes('hidden_rainbow')) {
-          newUnlockedLevels.push('hidden_rainbow');
-          unlockedSecret = '彩虹秘境终极关';
-        }
+        setVictoryModal({
+          isOpen: true,
+          isWin: true,
+          stars,
+          score: currentScore,
+          movesLeft: remainingMoves,
+          juiceEarned,
+          droppedSticker:
+            countsForProgress && stickerInfo
+              ? { name: stickerInfo.name, icon: stickerInfo.icon }
+              : undefined,
+          unlockedSecretLevelName: unlockedSecret,
+          isCheat: !countsForProgress,
+        });
+      } else if (remainingMoves <= 0) {
+        gameOverRef.current = true;
+        setVictoryModal({
+          isOpen: true,
+          isWin: false,
+          stars: 0,
+          score: currentScore,
+          movesLeft: 0,
+          juiceEarned: 0,
+          isCheat: mode === 'cheat',
+        });
+      }
+    },
+    [currentLevel, mode, saveData.records, saveData.unlockedLevels, unlockSecretLevel, updateSave]
+  );
 
-        const newStickers = {
-          ...prev.stickers,
-          [pickedFruit]: (prev.stickers[pickedFruit] || 0) + 1,
-        };
-
-        return {
-          ...prev,
-          records: newRecords,
-          unlockedLevels: newUnlockedLevels,
-          stickers: newStickers,
-          totalJuice: prev.totalJuice + juiceEarned,
-        };
-      });
-
-      setVictoryModal({
-        isOpen: true,
-        isWin: true,
-        stars,
-        score: currentScore,
-        movesLeft: remainingMoves,
-        juiceEarned,
-        droppedSticker: stickerInfo ? { name: stickerInfo.name, icon: stickerInfo.icon } : undefined,
-        unlockedSecretLevelName: unlockedSecret,
-      });
-    } else if (remainingMoves <= 0) {
-      setVictoryModal({
-        isOpen: true,
-        isWin: false,
-        stars: 0,
-        score: currentScore,
-        movesLeft: 0,
-        juiceEarned: 0,
-      });
-    }
-  }, [currentLevel, unlockSecretLevel, updateSave]);
-
-  // Super Cheats Implementations
+  // ================= CHEAT / SANDBOX HANDLERS =================
   const executeHammerSmash = async (r: number, c: number) => {
     const cell = grid[r]?.[c];
     if (!cell || cell.tile === 'empty') return;
@@ -324,7 +500,9 @@ export default function App() {
         cell.tile = 'normal';
         sceneRef.current?.triggerIceBreak(r, c, 0);
         setTargets((prev) =>
-          prev.map((t) => (t.type === 'ice' ? { ...t, currentCount: t.currentCount + 1 } : t))
+          prev.map((t) =>
+            t.type === 'ice' ? { ...t, currentCount: t.currentCount + 1 } : t
+          )
         );
       } else if (cell.tile === 'honey') {
         sound.playHoneyBreak();
@@ -332,7 +510,9 @@ export default function App() {
         cell.honeyHp = undefined;
         sceneRef.current?.triggerHoneyBreak(r, c, true);
         setTargets((prev) =>
-          prev.map((t) => (t.type === 'honey' ? { ...t, currentCount: t.currentCount + 1 } : t))
+          prev.map((t) =>
+            t.type === 'honey' ? { ...t, currentCount: t.currentCount + 1 } : t
+          )
         );
       }
 
@@ -348,11 +528,9 @@ export default function App() {
         await new Promise<void>((resolve) => {
           sceneRef.current?.animateClear(clearedFruit, undefined, resolve);
         });
-        cell.fruit = null;
-        cell.special = 'none';
+        clearCellFruit(cell);
       }
 
-      // Gravity & Refill
       const drops = applyGravityAndRefill(grid);
       await new Promise<void>((resolve) => {
         sceneRef.current?.animateDrops(drops, resolve);
@@ -361,19 +539,6 @@ export default function App() {
       setIsLocked(false);
       sceneRef.current?.syncPositionsFromGrid(grid);
     }
-  };
-
-  const handleDirectCellClick = (r: number, c: number): boolean => {
-    if (isHammerActive) {
-      setIsHammerActive(false);
-      executeHammerSmash(r, c);
-      return true;
-    }
-    if (isTapToPopActive) {
-      handleTapToPop(r, c);
-      return true;
-    }
-    return false;
   };
 
   const handleTapToPop = async (r: number, c: number) => {
@@ -392,8 +557,7 @@ export default function App() {
           const cell = grid[row][col];
           if (cell.fruit === fruitType && cell.tile !== 'empty') {
             clearedFruit.push({ r: row, c: col, fruit: cell.fruit });
-            cell.fruit = null;
-            cell.special = 'none';
+            clearCellFruit(cell);
           }
           if (Math.abs(row - r) <= 1 && Math.abs(col - c) <= 1) {
             if (cell.tile === 'ice1' || cell.tile === 'ice2') {
@@ -429,6 +593,19 @@ export default function App() {
       setIsLocked(false);
       sceneRef.current?.syncPositionsFromGrid(grid);
     }
+  };
+
+  const handleDirectCellClick = (r: number, c: number): boolean => {
+    if (isHammerActive) {
+      setIsHammerActive(false);
+      executeHammerSmash(r, c);
+      return true;
+    }
+    if (isTapToPopActive) {
+      handleTapToPop(r, c);
+      return true;
+    }
+    return false;
   };
 
   const handleSpawnRainbow = () => {
@@ -522,7 +699,9 @@ export default function App() {
 
   const handleTargetFruitTransmute = () => {
     if (isLocked) return;
-    const needed = targets.find((t) => t.type === 'fruit' && t.currentCount < t.targetCount)?.fruitType || 'strawberry';
+    const needed =
+      targets.find((t) => t.type === 'fruit' && t.currentCount < t.targetCount)?.fruitType ||
+      'strawberry';
     let changed = 0;
     for (let r = 0; r < grid.length; r++) {
       for (let c = 0; c < grid[r].length; c++) {
@@ -547,8 +726,7 @@ export default function App() {
           const cell = grid[r][c];
           if (cell.fruit && cell.tile !== 'empty') {
             clearedFruit.push({ r, c, fruit: cell.fruit });
-            cell.fruit = null;
-            cell.special = 'none';
+            clearCellFruit(cell);
           }
         }
       }
@@ -595,8 +773,7 @@ export default function App() {
               const cell = grid[gr][gc];
               if (cell.fruit && cell.tile !== 'empty') {
                 cleared.push({ r: gr, c: gc, fruit: cell.fruit });
-                cell.fruit = null;
-                cell.special = 'none';
+                clearCellFruit(cell);
               }
               if (cell.tile === 'ice1' || cell.tile === 'ice2') {
                 cell.tile = 'normal';
@@ -684,19 +861,13 @@ export default function App() {
       FRUIT_TYPES.forEach((f) => {
         allStickers[f] = 99;
       });
-      return {
-        ...prev,
-        stickers: allStickers,
-      };
+      return { ...prev, stickers: allStickers };
     });
   };
 
   const handleMaxJuice = () => {
     sound.playRainbow();
-    updateSave((prev) => ({
-      ...prev,
-      totalJuice: prev.totalJuice + 88888,
-    }));
+    updateSave((prev) => ({ ...prev, totalJuice: prev.totalJuice + 88888 }));
   };
 
   const handleUnlockAllLevels = () => {
@@ -709,10 +880,7 @@ export default function App() {
 
   const handleUnlockAllSkins = () => {
     sound.playSpecialCreate();
-    updateSave((prev) => ({
-      ...prev,
-      activeSkin: 'starlight',
-    }));
+    updateSave((prev) => ({ ...prev, activeSkin: 'starlight' }));
     sceneRef.current?.syncGrid(grid, currentLevel.theme, 'starlight');
   };
 
@@ -742,8 +910,7 @@ export default function App() {
           const cell = grid[r][c];
           if (cell.fruit) {
             cleared.push({ r, c, fruit: cell.fruit });
-            cell.fruit = null;
-            cell.special = 'none';
+            clearCellFruit(cell);
           }
           if (cell.tile === 'ice1' || cell.tile === 'ice2') {
             cell.tile = 'normal';
@@ -757,9 +924,7 @@ export default function App() {
         }
       }
 
-      setTargets((prev) =>
-        prev.map((t) => ({ ...t, currentCount: t.targetCount }))
-      );
+      setTargets((prev) => prev.map((t) => ({ ...t, currentCount: t.targetCount })));
       setScore((prev) => prev + 2500);
 
       await new Promise<void>((resolve) => {
@@ -788,9 +953,11 @@ export default function App() {
     checkGameEnd(fulfilledTargets, Math.max(movesLeft, 12), score + 6666);
   };
 
-  // Main turn-based swap execution
+  // ================= PLAYER TURN =================
   const handlePlayerSwap = async (r1: number, c1: number, r2: number, c2: number) => {
-    if (isLocked) return;
+    if (busyRef.current || gameOverRef.current) return;
+    if (!grid.length || !grid[r1] || !grid[r2]) return;
+    if (movesLeft <= 0 && !isInfiniteMoves) return;
 
     // Hammer mode intercept
     if (isHammerActive) {
@@ -799,290 +966,212 @@ export default function App() {
       return;
     }
 
-    if (movesLeft <= 0 && !isInfiniteMoves) return;
-
-    const f1 = grid[r1]?.[c1];
-    const f2 = grid[r2]?.[c2];
+    const f1 = grid[r1][c1];
+    const f2 = grid[r2][c2];
     if (!f1 || !f2 || !f1.fruit || !f2.fruit) return;
 
-    const isSpecialCombo = f1.special !== 'none' && f2.special !== 'none';
-    const isRainbowSwap = f1.special === 'rainbow' || f2.special === 'rainbow';
+    if (f1.tile === 'portal_in' || f2.tile === 'portal_in') {
+      sessionStatsRef.current.usedPortal = true;
+    }
 
-    // Verify move validity
-    const tempFruit = f1.fruit;
-    const tempSpecial = f1.special;
-    f1.fruit = f2.fruit;
-    f1.special = f2.special;
-    f2.fruit = tempFruit;
-    f2.special = tempSpecial;
+    // Resolve the whole cascade up-front (pure logic), then replay animations.
+    const outcome = resolveTurn(grid, r1, c1, r2, c2, {
+      allowNoMatch: isFreeSwapActive || isGodMode,
+      godBlast: isGodMode,
+    });
 
-    const matches = findMatches(grid, { r1, c1, r2, c2 });
-
-    // Restore
-    f2.fruit = f1.fruit;
-    f2.special = f1.special;
-    f1.fruit = tempFruit;
-    f1.special = tempSpecial;
-
-    // If free swap cheat is OFF and no match, gently bounce back without corruption
-    if (!isSpecialCombo && !isRainbowSwap && matches.length === 0 && !isFreeSwapActive && !isGodMode) {
+    if (!outcome.valid) {
       sound.playInvalid();
       sceneRef.current?.animateInvalidSwap(r1, c1, r2, c2);
+      showToast('这一步无法消除，换个方向试试');
       return;
     }
 
-    // VALID SWAP! Lock user interaction during animation cascade
+    busyRef.current = true;
     setIsLocked(true);
     sound.playSwap();
 
     let newMoves = movesLeft;
     if (!isInfiniteMoves && !isGodMode) {
-      newMoves = movesLeft - 1;
+      newMoves = Math.max(0, movesLeft - 1);
       setMovesLeft(newMoves);
     }
 
     try {
-      // Apply actual swap to grid: SWAP FRUIT, SPECIAL AND ID!
-      const tempId = f1.id;
-      f1.fruit = f2.fruit;
-      f1.special = f2.special;
-      f1.id = f2.id;
-
-      f2.fruit = tempFruit;
-      f2.special = tempSpecial;
-      f2.id = tempId;
-
+      // Slide the two fruits past each other.
       await new Promise<void>((resolve) => {
-        sceneRef.current?.animateSwap(r1, c1, r2, c2, resolve);
+        if (sceneRef.current) sceneRef.current.animateSwap(r1, c1, r2, c2, resolve);
+        else resolve();
       });
 
-      // Check if swap involved portals
-      if (f1.tile === 'portal_in' || f2.tile === 'portal_in') {
-        sessionStatsRef.current.usedPortal = true;
-        if (currentLevel.id === 'main_4') {
-          unlockSecretLevel('hidden_cloud');
-        }
+      // Portal-related secret unlock
+      if (
+        (f1.tile === 'portal_in' || f2.tile === 'portal_in') &&
+        currentLevel.id === 'main_4'
+      ) {
+        unlockSecretLevel('hidden_cloud');
       }
 
       let runningScore = score;
-      let localCombo = 0;
-      let currentTargets = [...targets];
+      let currentTargets: LevelTarget[] = targets.map((t) => ({ ...t }));
 
-      // Execution routine: handle matches, explosions, obstacle breaks, and gravity drops
-      let keepCascading = true;
+      for (const step of outcome.steps) {
+        runningScore += step.points;
 
-      while (keepCascading) {
-        localCombo++;
-        setCombo(localCombo);
-        sessionStatsRef.current.maxCombo = Math.max(sessionStatsRef.current.maxCombo, localCombo);
+        if (step.ice.length > 0) {
+          sound.playIceBreak();
+          for (const pt of step.ice) {
+            const iceLevel = grid[pt.r][pt.c].tile === 'ice1' ? 1 : 0;
+            sceneRef.current?.triggerIceBreak(pt.r, pt.c, iceLevel as 0 | 1);
+          }
+        }
 
-        if (currentLevel.id === 'main_2' && sessionStatsRef.current.maxCombo >= 4) {
+        if (step.honey.length > 0) {
+          sound.playHoneyBreak();
+          for (const pt of step.honey) {
+            sceneRef.current?.triggerHoneyBreak(pt.r, pt.c, pt.destroyed);
+          }
+          const destroyed = step.honey.filter((h) => h.destroyed).length;
+          if (destroyed > 0) {
+            sessionStatsRef.current.honeySmashed += destroyed;
+            if (
+              currentLevel.id === 'main_3' &&
+              sessionStatsRef.current.honeySmashed >= 6
+            ) {
+              unlockSecretLevel('hidden_honeycomb');
+            }
+          }
+        }
+
+        if (step.specials.length > 0) {
+          sound.playSpecialCreate();
+          if (step.specials.some((s) => s.type === 'rainbow')) {
+            sessionStatsRef.current.rainbowCreated = true;
+            unlockSecretLevel('egg_night');
+          }
+          if (step.specials.some((s) => s.type === 'bomb')) {
+            sessionStatsRef.current.bombCreated = true;
+            unlockSecretLevel('egg_sakura');
+          }
+        }
+
+        if (currentLevel.id === 'main_2' && step.combo >= 4) {
           unlockSecretLevel('hidden_ice_lake');
         }
-
-        const cellsToClear: { r: number; c: number }[] = [];
-        let specialCreated: { r: number; c: number; type: SpecialType } | undefined = undefined;
-
-        if (localCombo === 1 && (isSpecialCombo || isRainbowSwap)) {
-          if (isSpecialCombo) {
-            const comboCells = getSpecialComboExplosion(grid, r1, c1, r2, c2, tempSpecial, f2.special);
-            cellsToClear.push(...comboCells);
-            sound.playBomb();
-          } else if (isRainbowSwap) {
-            const rainbowPos = tempSpecial === 'rainbow' ? { r: r2, c: c2 } : { r: r1, c: c1 };
-            const partnerFruit = tempSpecial === 'rainbow' ? f1.fruit : f2.fruit;
-            const rainbowCells = getSpecialExplosionCells(grid, rainbowPos.r, rainbowPos.c, 'rainbow', partnerFruit);
-            cellsToClear.push(...rainbowCells);
-            sound.playRainbow();
-          }
-        } else {
-          const found = findMatches(grid, localCombo === 1 ? { r1, c1, r2, c2 } : undefined);
-
-          if (found.length === 0) {
-            if (localCombo === 1 && (isGodMode || isFreeSwapActive)) {
-              // Forced Elimination Cheat: blast the swapped fruits and 3x3 surrounding cells!
-              sound.playBomb();
-              for (let dr = -1; dr <= 1; dr++) {
-                for (let dc = -1; dc <= 1; dc++) {
-                  const gr = r2 + dr;
-                  const gc = c2 + dc;
-                  if (gr >= 0 && gr < grid.length && gc >= 0 && gc < grid[0].length) {
-                    const cCell = grid[gr][gc];
-                    if (cCell.fruit && cCell.tile !== 'empty') {
-                      cellsToClear.push({ r: gr, c: gc });
-                    }
-                  }
-                }
-              }
-              specialCreated = { r: r2, c: c2, type: isGodMode ? 'rainbow' : 'bomb' };
-            } else {
-              keepCascading = false;
-              break;
-            }
-          } else {
-            sound.playMatch(localCombo);
-
-            for (const group of found) {
-              cellsToClear.push(...group.cells);
-
-              const matchedFruit = group.fruit;
-              currentTargets = currentTargets.map((tgt) => {
-                if (tgt.type === 'fruit' && tgt.fruitType === matchedFruit) {
-                  return { ...tgt, currentCount: tgt.currentCount + group.cells.length };
-                }
-                return tgt;
-              });
-
-              if (matchedFruit === 'watermelon' && currentLevel.theme === 'ice') {
-                unlockSecretLevel('egg_coral');
-              }
-
-              if (group.specialProduced) {
-                specialCreated = group.specialProduced;
-                sound.playSpecialCreate();
-
-                if (group.specialProduced.type === 'rainbow') {
-                  unlockSecretLevel('egg_night');
-                } else if (group.specialProduced.type === 'bomb') {
-                  unlockSecretLevel('egg_sakura');
-                }
-              } else if (isGodMode && !specialCreated && group.cells[0]) {
-                specialCreated = {
-                  r: group.cells[0].r,
-                  c: group.cells[0].c,
-                  type: Math.random() > 0.5 ? 'rainbow' : 'bomb',
-                };
-              }
-            }
-          }
+        if (
+          currentLevel.theme === 'ice' &&
+          step.cleared.some((item) => item.fruit === 'watermelon')
+        ) {
+          sessionStatsRef.current.watermelonMatchedInIce = true;
+          unlockSecretLevel('egg_coral');
         }
 
-        if (cellsToClear.length === 0) {
-          keepCascading = false;
-          break;
-        }
+        sessionStatsRef.current.maxCombo = Math.max(
+          sessionStatsRef.current.maxCombo,
+          step.combo
+        );
 
-        // De-duplicate cleared cells
-        const uniqueMap = new Map<string, { r: number; c: number }>();
-        for (const pt of cellsToClear) {
-          uniqueMap.set(`${pt.r}_${pt.c}`, pt);
-        }
-        const uniqueCleared = Array.from(uniqueMap.values());
+        sound.playMatch(step.combo);
+        setCombo(step.combo);
 
-        const clearedFruits: { r: number; c: number; fruit: FruitType }[] = [];
-        for (const pt of uniqueCleared) {
-          const cell = grid[pt.r][pt.c];
-          if (cell.fruit) {
-            clearedFruits.push({ r: pt.r, c: pt.c, fruit: cell.fruit });
-          }
-        }
-
-        const { damagedIce, damagedHoney } = damageNeighborObstacles(grid, uniqueCleared);
-
-        if (damagedIce.length > 0) {
-          sound.playIceBreak();
-          for (const pt of damagedIce) {
-            const cell = grid[pt.r][pt.c];
-            const level = cell.tile === 'ice1' ? 1 : 0;
-            sceneRef.current?.triggerIceBreak(pt.r, pt.c, level);
-            currentTargets = currentTargets.map((tgt) => {
-              if (tgt.type === 'ice') {
-                return { ...tgt, currentCount: tgt.currentCount + 1 };
-              }
-              return tgt;
-            });
-          }
-        }
-
-        if (damagedHoney.length > 0) {
-          sound.playHoneyBreak();
-          for (const pt of damagedHoney) {
-            const cell = grid[pt.r][pt.c];
-            const destroyed = cell.tile !== 'honey';
-            sceneRef.current?.triggerHoneyBreak(pt.r, pt.c, destroyed);
-            if (destroyed) {
-              sessionStatsRef.current.honeySmashed++;
-              if (currentLevel.id === 'main_3' && sessionStatsRef.current.honeySmashed >= 6) {
-                unlockSecretLevel('hidden_honeycomb');
-              }
-
-              currentTargets = currentTargets.map((tgt) => {
-                if (tgt.type === 'honey') {
-                  return { ...tgt, currentCount: tgt.currentCount + 1 };
-                }
-                return tgt;
-              });
-            }
-          }
-        }
-
-        const points = uniqueCleared.length * 50 * localCombo;
-        runningScore += points;
+        currentTargets = applyStepToTargets(currentTargets, step, runningScore);
+        setTargets(currentTargets);
         setScore(runningScore);
 
-        currentTargets = currentTargets.map((tgt) => {
-          if (tgt.type === 'score') {
-            return { ...tgt, currentCount: runningScore };
+        const firstSpecial = step.specials[0];
+        await new Promise<void>((resolve) => {
+          if (sceneRef.current) {
+            sceneRef.current.animateClear(
+              step.cleared,
+              firstSpecial ? { r: firstSpecial.r, c: firstSpecial.c, type: firstSpecial.type } : undefined,
+              resolve
+            );
+          } else {
+            resolve();
           }
-          return tgt;
         });
-        setTargets(currentTargets);
 
         await new Promise<void>((resolve) => {
-          sceneRef.current?.animateClear(clearedFruits, specialCreated, resolve);
+          if (sceneRef.current) sceneRef.current.animateDrops(step.drops, resolve);
+          else resolve();
         });
 
-        for (const pt of uniqueCleared) {
-          grid[pt.r][pt.c].fruit = null;
-          grid[pt.r][pt.c].special = 'none';
-        }
-
-        if (specialCreated) {
-          grid[specialCreated.r][specialCreated.c].fruit = 'strawberry';
-          grid[specialCreated.r][specialCreated.c].special = specialCreated.type;
-        }
-
-        const drops = applyGravityAndRefill(grid);
-        await new Promise<void>((resolve) => {
-          sceneRef.current?.animateDrops(drops, resolve);
-        });
-
-        await new Promise((r) => setTimeout(r, 60 / saveData.settings.animationSpeed));
+        await new Promise((r) =>
+          setTimeout(r, 50 / Math.max(0.5, saveData.settings.animationSpeed))
+        );
       }
 
-      if (!hasPossibleMove(grid)) {
-        shuffleBoard(grid);
+      setCombo(0);
+
+      if (outcome.shuffled) {
         sceneRef.current?.syncGrid(grid, currentLevel.theme, saveData.activeSkin);
+        showToast('没有可消除的组合，已自动洗牌');
+      } else {
+        sceneRef.current?.syncPositionsFromGrid(grid);
       }
 
+      setTargets(currentTargets);
       checkGameEnd(currentTargets, newMoves, runningScore);
     } finally {
+      busyRef.current = false;
       setIsLocked(false);
       sceneRef.current?.syncPositionsFromGrid(grid);
+      setTurnCount((n) => n + 1);
     }
   };
 
-  // Hint button handler
+  // Bridge the long-lived 3D scene to the latest React handlers.
+  useLayoutEffect(() => {
+    handlersRef.current.onSwapAttempt = handlePlayerSwap;
+    handlersRef.current.onCellClick = handleDirectCellClick;
+  });
+
+  // Hint button handler — points at a swap that actually advances the objective
   const handleGetHint = () => {
-    if (isLocked) return;
-    const move = hasPossibleMove(grid);
+    if (isLocked || gameOverRef.current) return;
+    const move = findObjectiveMove(grid, targets);
     if (move && sceneRef.current) {
       sound.playSpecialCreate();
       sceneRef.current.setHint({ r: move.r1, c: move.c1 });
-      setTimeout(() => {
+      const wanted = targets
+        .filter((t) => t.type === 'fruit' && t.currentCount < t.targetCount)
+        .map((t) => t.fruitType);
+      showToast(
+        wanted.length > 0
+          ? '提示：跳动的水果换一下就能推进目标'
+          : '提示：跳动的水果可以交换'
+      );
+      if (hintTimerRef.current) window.clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = window.setTimeout(() => {
         sceneRef.current?.setHint(null);
       }, 3500);
+    } else {
+      showToast('暂时没有可消除的位置，正在自动洗牌');
+      shuffleBoard(grid);
+      sceneRef.current?.syncGrid(grid, currentLevel.theme, saveData.activeSkin);
     }
   };
 
-  // Auto-Play Bot Loop (看电影自动消除挂机托管)
+  // Gently surface a hint if the player idles in play mode.
   useEffect(() => {
+    if (mode !== 'play') return;
+    if (isLocked || isAnyModalOpen || gameOverRef.current) return;
+    if (!grid.length || movesLeft <= 0) return;
+    const timer = window.setTimeout(() => {
+      handleGetHint();
+    }, 9000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, isLocked, isAnyModalOpen, turnCount, movesLeft, grid.length]);
+
+  // Auto-Play Bot Loop (cheat sandbox only)
+  useEffect(() => {
+    if (mode !== 'cheat') return;
     if (!isAutoPlayActive && !isTurboAutoPlay) return;
 
     const intervalTime = isTurboAutoPlay ? 220 : 620;
 
     const timer = setInterval(() => {
-      // 1. If victory modal is open: auto advance to next level after brief celebration
       if (victoryModal?.isOpen) {
         if (victoryModal.isWin) {
           const mainLevels = ALL_LEVELS.filter((l) => l.category === 'main');
@@ -1093,24 +1182,19 @@ export default function App() {
             initLevel(currentLevel);
           }
         } else {
-          // If lost, restart level immediately
           initLevel(currentLevel);
         }
         return;
       }
 
-      // 2. If locked (animating), wait for animations to complete
       if (isLocked) return;
 
-      // 3. Look for the best move
       let bestMove: { r1: number; c1: number; r2: number; c2: number } | null = null;
 
-      // Priority 1: Special Fruit Swaps
       for (let r = 0; r < grid.length && !bestMove; r++) {
         for (let c = 0; c < grid[r].length && !bestMove; c++) {
           const cell = grid[r][c];
           if (!cell.fruit || cell.special === 'none') continue;
-
           const neighbors = [
             { r: r, c: c + 1 },
             { r: r + 1, c: c },
@@ -1118,18 +1202,20 @@ export default function App() {
           for (const n of neighbors) {
             if (n.r < grid.length && n.c < grid[0].length) {
               const nCell = grid[n.r][n.c];
-              if (nCell.fruit) {
-                if (cell.special === 'rainbow' || nCell.special === 'rainbow' || nCell.special !== 'none') {
-                  bestMove = { r1: r, c1: c, r2: n.r, c2: n.c };
-                  break;
-                }
+              if (
+                nCell.fruit &&
+                (cell.special === 'rainbow' ||
+                  nCell.special === 'rainbow' ||
+                  nCell.special !== 'none')
+              ) {
+                bestMove = { r1: r, c1: c, r2: n.r, c2: n.c };
+                break;
               }
             }
           }
         }
       }
 
-      // Priority 2: Standard Match-3 moves
       if (!bestMove) {
         const rows = grid.length;
         const cols = grid[0]?.length || 0;
@@ -1149,7 +1235,6 @@ export default function App() {
                 const nCell = grid[n.r][n.c];
                 if (!nCell.fruit || nCell.tile === 'empty' || nCell.tile === 'honey') continue;
 
-                // Test swap
                 const testFruit: FruitType = cell.fruit;
                 const testSpec: SpecialType = cell.special;
                 cell.fruit = nCell.fruit;
@@ -1159,7 +1244,6 @@ export default function App() {
 
                 const matches = findMatches(grid);
 
-                // Restore
                 nCell.fruit = cell.fruit;
                 nCell.special = cell.special;
                 cell.fruit = testFruit;
@@ -1175,7 +1259,6 @@ export default function App() {
         }
       }
 
-      // Execute best move or trigger a big nova clear
       if (bestMove) {
         handlePlayerSwap(bestMove.r1, bestMove.c1, bestMove.r2, bestMove.c2);
       } else {
@@ -1184,14 +1267,81 @@ export default function App() {
     }, intervalTime);
 
     return () => clearInterval(timer);
-  }, [isAutoPlayActive, isTurboAutoPlay, isLocked, grid, victoryModal, currentLevel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, isAutoPlayActive, isTurboAutoPlay, isLocked, grid, victoryModal, currentLevel]);
+
+  // ================= MODE SWITCHING =================
+  const resetCheatToggles = useCallback(() => {
+    setIsHammerActive(false);
+    setIsFreeSwapActive(false);
+    setIsTeleportSwapActive(false);
+    setIsTapToPopActive(false);
+    setIsInfiniteMoves(false);
+    setIsAutoPlayActive(false);
+    setIsTurboAutoPlay(false);
+    setIsGodMode(false);
+  }, []);
+
+  /**
+   * Switch between the two modes from the side panel.
+   *
+   * The two modes share one board, one save file and one session — the panel is
+   * just a switch. Leaving 闯关 mode resets the cheat toggles and restarts the
+   * level so a cheated run can never leak into the honest leaderboard.
+   */
+  const applyMode = (next: GameMode) => {
+    const changed = next !== mode;
+    if (!changed) return;
+
+    if (next === 'play') {
+      resetCheatToggles();
+    }
+
+    setMode(next);
+    updateSave((prev) => ({ ...prev, mode: next }));
+    sound.playSpecialCreate();
+    // Restart the current level so the leaderboard stays honest after switching.
+    initLevel(currentLevel);
+
+    if (next === 'play') {
+      let seen = false;
+      try {
+        seen = Boolean(localStorage.getItem(TUTORIAL_KEY));
+      } catch {
+        seen = false;
+      }
+      if (!seen) setIsTutorialOpen(true);
+      showToast('已切回闯关模式 · 本关重新开始');
+    } else {
+      showToast('外挂模式已开启 · 本局不计入战绩');
+    }
+  };
+
+  const closeTutorial = () => {
+    try {
+      localStorage.setItem(TUTORIAL_KEY, '1');
+    } catch {
+      /* ignore */
+    }
+    setIsTutorialOpen(false);
+  };
+
+  // Footer stats for the start menu
+  const mainLevels = ALL_LEVELS.filter((l) => l.category === 'main');
+  const mainStars = mainLevels.reduce(
+    (sum, l) => sum + (saveData.records[l.id]?.stars ?? 0),
+    0
+  );
+  const clearedLevels = Object.values(saveData.records).filter((r) => r.completed).length;
+  const bestScore = saveData.records[currentLevel.id]?.highScore ?? 0;
+  const canHint = !isLocked && !isAnyModalOpen && (movesLeft > 0 || isInfiniteMoves);
 
   return (
     <main className="relative w-full h-full overflow-hidden bg-slate-950 select-none">
-      {/* 3D WebGL Canvas Viewport - Maximized to 100% full screen */}
+      {/* 3D WebGL Canvas Viewport */}
       <div
         ref={mountRef}
-        className="w-full h-full absolute inset-0 z-0 touch-none cursor-grab active:cursor-grabbing"
+        className="w-full h-full absolute inset-0 z-0 touch-none cursor-pointer"
       />
 
       {/* Top Narrow Navigation Header */}
@@ -1214,67 +1364,71 @@ export default function App() {
         onRestart={() => initLevel(currentLevel)}
       />
 
-      {/* Super Cheats & Boosters Dock (Top-Left) */}
-      <CheatsDock
-        isInfiniteMoves={isInfiniteMoves}
-        onToggleInfiniteMoves={() => setIsInfiniteMoves(!isInfiniteMoves)}
-        onAddMoves={handleAddMoves}
-        onInstantWin={handleInstantWin}
-        onFullBoardNova={handleFullBoardNova}
-        onRowLaser={handleRowLaser}
-        onColLaser={handleColLaser}
-        onShockwave={handleShockwave}
-        onSpawnRainbow={handleSpawnRainbow}
-        onSpawnBombRain={handleSpawnBombRain}
-        onSpawnCrossLaser={handleSpawnCrossLaser}
-        onStripedMatrix={handleStripedMatrix}
-        onRainbowDuo={handleRainbowDuo}
-        onTargetFruitTransmute={handleTargetFruitTransmute}
-        onInstantMeltIce={handleInstantMeltIce}
-        onInstantPurgeHoney={handleInstantPurgeHoney}
-        isHammerActive={isHammerActive}
-        onToggleHammer={() => {
-          setIsHammerActive(!isHammerActive);
-          if (isFreeSwapActive) setIsFreeSwapActive(false);
-        }}
-        isFreeSwapActive={isFreeSwapActive}
-        onToggleFreeSwap={() => {
-          setIsFreeSwapActive(!isFreeSwapActive);
-          if (isHammerActive) setIsHammerActive(false);
-        }}
-        isTeleportSwapActive={isTeleportSwapActive}
-        onToggleTeleportSwap={() => setIsTeleportSwapActive(!isTeleportSwapActive)}
-        isTapToPopActive={isTapToPopActive}
-        onToggleTapToPop={() => setIsTapToPopActive(!isTapToPopActive)}
-        isAutoPlayActive={isAutoPlayActive}
-        onToggleAutoPlay={() => setIsAutoPlayActive(!isAutoPlayActive)}
-        isTurboAutoPlay={isTurboAutoPlay}
-        onToggleTurboAutoPlay={() => setIsTurboAutoPlay(!isTurboAutoPlay)}
-        isGodMode={isGodMode}
-        onToggleGodMode={() => {
-          const next = !isGodMode;
-          setIsGodMode(next);
-          if (next) {
-            setIsInfiniteMoves(true);
-            setIsFreeSwapActive(true);
-            setIsTapToPopActive(true);
-          }
-        }}
-        onLuckyShuffle={handleLuckyShuffle}
-        onMaxStickers={handleMaxStickers}
-        onMaxJuice={handleMaxJuice}
-        onUnlockAllLevels={handleUnlockAllLevels}
-        onUnlockAllSkins={handleUnlockAllSkins}
-        onOneClickAllGod={handleOneClickAllGod}
-      />
+      {/* Cheat sandbox dock is only mounted in cheat mode */}
+      {mode === 'cheat' && (
+        <CheatsDock
+          isInfiniteMoves={isInfiniteMoves}
+          onToggleInfiniteMoves={() => setIsInfiniteMoves(!isInfiniteMoves)}
+          onAddMoves={handleAddMoves}
+          onInstantWin={handleInstantWin}
+          onFullBoardNova={handleFullBoardNova}
+          onRowLaser={handleRowLaser}
+          onColLaser={handleColLaser}
+          onShockwave={handleShockwave}
+          onSpawnRainbow={handleSpawnRainbow}
+          onSpawnBombRain={handleSpawnBombRain}
+          onSpawnCrossLaser={handleSpawnCrossLaser}
+          onStripedMatrix={handleStripedMatrix}
+          onRainbowDuo={handleRainbowDuo}
+          onTargetFruitTransmute={handleTargetFruitTransmute}
+          onInstantMeltIce={handleInstantMeltIce}
+          onInstantPurgeHoney={handleInstantPurgeHoney}
+          isHammerActive={isHammerActive}
+          onToggleHammer={() => {
+            setIsHammerActive(!isHammerActive);
+            if (isFreeSwapActive) setIsFreeSwapActive(false);
+          }}
+          isFreeSwapActive={isFreeSwapActive}
+          onToggleFreeSwap={() => {
+            setIsFreeSwapActive(!isFreeSwapActive);
+            if (isHammerActive) setIsHammerActive(false);
+          }}
+          isTeleportSwapActive={isTeleportSwapActive}
+          onToggleTeleportSwap={() => setIsTeleportSwapActive(!isTeleportSwapActive)}
+          isTapToPopActive={isTapToPopActive}
+          onToggleTapToPop={() => setIsTapToPopActive(!isTapToPopActive)}
+          isAutoPlayActive={isAutoPlayActive}
+          onToggleAutoPlay={() => setIsAutoPlayActive(!isAutoPlayActive)}
+          isTurboAutoPlay={isTurboAutoPlay}
+          onToggleTurboAutoPlay={() => setIsTurboAutoPlay(!isTurboAutoPlay)}
+          isGodMode={isGodMode}
+          onToggleGodMode={() => {
+            const next = !isGodMode;
+            setIsGodMode(next);
+            if (next) {
+              setIsInfiniteMoves(true);
+              setIsFreeSwapActive(true);
+              setIsTapToPopActive(true);
+            }
+          }}
+          onLuckyShuffle={handleLuckyShuffle}
+          onMaxStickers={handleMaxStickers}
+          onMaxJuice={handleMaxJuice}
+          onUnlockAllLevels={handleUnlockAllLevels}
+          onUnlockAllSkins={handleUnlockAllSkins}
+          onOneClickAllGod={handleOneClickAllGod}
+        />
+      )}
 
-      {/* Mini Top-Right Floating HUD (Unobtrusive) */}
+      {/* Mini Floating HUD */}
       <MiniHUD
         targets={targets}
         movesLeft={movesLeft}
         score={score}
         combo={combo}
         isInfiniteMoves={isInfiniteMoves}
+        bestScore={bestScore}
+        mode={mode}
       />
 
       {/* Collapsible Bottom Zen Dock */}
@@ -1289,10 +1443,7 @@ export default function App() {
         }}
         boardSkin={saveData.activeSkin}
         onSetBoardSkin={(sk) => {
-          updateSave((prev) => ({
-            ...prev,
-            activeSkin: sk,
-          }));
+          updateSave((prev) => ({ ...prev, activeSkin: sk }));
           sceneRef.current?.syncGrid(grid, currentLevel.theme, sk);
         }}
         quality={saveData.settings.quality}
@@ -1304,9 +1455,25 @@ export default function App() {
           }));
         }}
         onGetHint={handleGetHint}
-        canHint={!isLocked && movesLeft > 0}
+        canHint={canHint}
         onOpenManual={() => setIsManualOpen(true)}
       />
+
+      {/* Level start banner */}
+      {introLevelId && (
+        <LevelIntroToast
+          key={introLevelId}
+          level={currentLevel}
+          onClose={() => setIntroLevelId(null)}
+        />
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div className="pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 z-40 rounded-full bg-slate-900/90 border border-white/10 px-3.5 py-1.5 text-[11px] text-slate-200 shadow-lg backdrop-blur-md animate-in fade-in slide-in-from-bottom-1 duration-200">
+          {toast}
+        </div>
+      )}
 
       {/* Secret Level Discovery Toast */}
       {secretToastName && (
@@ -1315,6 +1482,20 @@ export default function App() {
           onClose={() => setSecretToastName(null)}
         />
       )}
+
+      {/* Start / Mode Menu */}
+      {/* Side mode panel — the two modes live side by side, player mode first */}
+      <ModePanel
+        mode={mode}
+        isOpen={isModePanelOpen}
+        onToggleOpen={() => setIsModePanelOpen((prev) => !prev)}
+        onSelectMode={applyMode}
+        mainStars={mainStars}
+        clearedLevels={clearedLevels}
+      />
+
+      {/* First-time play tutorial */}
+      {isTutorialOpen && <PlayTutorialModal onClose={closeTutorial} />}
 
       {/* Level Select Modal */}
       {isLevelSelectOpen && (
@@ -1352,6 +1533,7 @@ export default function App() {
       {isSettingsOpen && (
         <SettingsModal
           settings={saveData.settings}
+          mode={mode}
           onUpdateSettings={(newSet) => {
             if (newSet.soundVolume !== undefined) sound.setSoundVolume(newSet.soundVolume);
             if (newSet.musicVolume !== undefined) sound.setMusicVolume(newSet.musicVolume);
@@ -1368,6 +1550,10 @@ export default function App() {
             window.location.reload();
           }}
           onOpenManual={() => setIsManualOpen(true)}
+          onOpenModeMenu={() => {
+            setIsSettingsOpen(false);
+            setIsModePanelOpen(true);
+          }}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
@@ -1383,16 +1569,14 @@ export default function App() {
           juiceEarned={victoryModal.juiceEarned}
           droppedSticker={victoryModal.droppedSticker}
           unlockedSecretLevelName={victoryModal.unlockedSecretLevelName}
-          onNextLevel={
-            (() => {
-              const mainLevels = ALL_LEVELS.filter((l) => l.category === 'main');
-              const idx = mainLevels.findIndex((l) => l.id === currentLevel.id);
-              if (idx !== -1 && idx + 1 < mainLevels.length) {
-                return () => handleSelectLevel(mainLevels[idx + 1].id);
-              }
-              return undefined;
-            })()
-          }
+          isCheat={victoryModal.isCheat}
+          onNextLevel={(() => {
+            const idx = mainLevels.findIndex((l) => l.id === currentLevel.id);
+            if (idx !== -1 && idx + 1 < mainLevels.length) {
+              return () => handleSelectLevel(mainLevels[idx + 1].id);
+            }
+            return undefined;
+          })()}
           onRestart={() => initLevel(currentLevel)}
           onOpenLevelSelect={() => {
             setVictoryModal(null);

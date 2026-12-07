@@ -1,20 +1,24 @@
 import React from 'react';
-import { X, Volume2, BookOpen, HelpCircle, RotateCcw } from 'lucide-react';
-import { GameSettings } from '../types/game';
+import { X, Volume2, BookOpen, HelpCircle, RotateCcw, Gamepad2, Wand2 } from 'lucide-react';
+import { GameSettings, GameMode } from '../types/game';
 
 interface SettingsModalProps {
   settings: GameSettings;
+  mode?: GameMode;
   onUpdateSettings: (newSettings: Partial<GameSettings>) => void;
   onResetProgress: () => void;
   onOpenManual?: () => void;
+  onOpenModeMenu?: () => void;
   onClose: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  mode = 'play',
   onUpdateSettings,
   onResetProgress,
   onOpenManual,
+  onOpenModeMenu,
   onClose,
 }) => {
   return (
@@ -101,6 +105,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Game Mode */}
+          {onOpenModeMenu && (
+            <div className="bg-slate-800/40 rounded-2xl p-4 border border-white/5 flex flex-col gap-2.5">
+              <h3 className="font-semibold text-white flex items-center gap-2">
+                {mode === 'play' ? (
+                  <Gamepad2 className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <Wand2 className="w-4 h-4 text-purple-400" />
+                )}
+                <span>游戏模式</span>
+              </h3>
+              <p className="text-slate-400">
+                当前处于
+                <strong className={mode === 'play' ? 'text-emerald-300' : 'text-purple-300'}>
+                  {mode === 'play' ? '闯关模式' : '外挂乐园'}
+                </strong>
+                。{mode === 'play'
+                  ? '有限步数、关卡目标与星级存档都会正常记录。'
+                  : '纯爽玩空间，本局不计入星级与通关进度。'}
+              </p>
+              <button
+                onClick={() => {
+                  onClose();
+                  onOpenModeMenu();
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 text-xs font-medium cursor-pointer transition-colors self-start"
+              >
+                切换模式…
+              </button>
+            </div>
+          )}
 
           {/* Full Manual Banner Button */}
           {onOpenManual && (

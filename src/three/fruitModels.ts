@@ -630,15 +630,17 @@ export function createBoardTile(skin: BoardSkin = 'wood'): THREE.Group {
     bevelColor = 0x0d9488;
   }
 
-  // Rounded Voxel Base Tile: Box with gentle beveled inset plate
+  // Rounded Voxel Base Tile: a thin plate rather than a thick block. A thick
+  // block reads as a separate row under the fruit once the camera is tilted,
+  // which makes the grid hard to follow. Thin plates stay aligned with the fruit.
   const baseMat = getMaterial(`tile_base_${skin}`, () => new THREE.MeshStandardMaterial({
     color: baseColor,
     roughness: 0.7,
     metalness: 0.05,
   }));
-  const baseGeo = new THREE.BoxGeometry(1.12, 0.28, 1.12);
+  const baseGeo = new THREE.BoxGeometry(1.12, 0.1, 1.12);
   const baseMesh = new THREE.Mesh(baseGeo, baseMat);
-  baseMesh.position.y = -0.64;
+  baseMesh.position.y = -0.56;
   baseMesh.receiveShadow = true;
   group.add(baseMesh);
 
@@ -648,9 +650,9 @@ export function createBoardTile(skin: BoardSkin = 'wood'): THREE.Group {
     roughness: 0.55,
     metalness: 0.05,
   }));
-  const plateGeo = new THREE.CylinderGeometry(0.48, 0.48, 0.05, 20);
+  const plateGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.04, 20);
   const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-  plateMesh.position.y = -0.48;
+  plateMesh.position.y = -0.49;
   plateMesh.receiveShadow = true;
   group.add(plateMesh);
 

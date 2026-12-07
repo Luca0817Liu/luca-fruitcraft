@@ -38,10 +38,10 @@ export const ManualModal: React.FC<ManualModalProps> = ({
   const navItems = [
     { id: 'rules' as const, label: '基础操作与规则', icon: Gamepad2 },
     { id: 'specials' as const, label: '特殊水果与连携技', icon: Zap },
-    { id: 'cheats' as const, label: '解压开挂神器', icon: Wand2 },
     { id: 'obstacles' as const, label: '立体障碍与机关', icon: ShieldAlert },
     { id: 'secrets' as const, label: '3D 隐藏秘境攻略', icon: Compass },
     { id: 'collection' as const, label: '贴纸手账与底座', icon: Palette },
+    { id: 'cheats' as const, label: '外挂乐园特权', icon: Wand2 },
     { id: 'zen' as const, label: '舒缓解压指南', icon: Smile },
   ];
 
@@ -166,6 +166,43 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                     在棋盘横向或纵向连成 <strong className="text-white">至少 3 个相同水果</strong> 即可触发消除，碎裂成果汁微粒。消除后上方水果受真实重力自然下落填充，自动检测并触发多重连锁（Combo），每次连锁消除的音效音调将逐级攀升，产生极度舒适的解压爽感。
                   </p>
                 </div>
+
+                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-slate-200">
+                  <h4 className="font-semibold text-emerald-300 text-sm mb-1.5">闯关模式怎么玩</h4>
+                  <ul className="space-y-1.5 text-slate-300 leading-relaxed list-disc list-inside">
+                    <li>
+                      右上角 <strong className="text-white">本关目标</strong> 列出需要收集的水果 / 打破的冰块与蜜罐，
+                      下方进度条会实时告诉你还差多少。
+                    </li>
+                    <li>
+                      每次有效交换消耗 <strong className="text-white">1 步</strong>。步数用完前完成所有目标即通关，
+                      剩余步数越多星级越高（≥6 步 3 星，≥2 步 2 星）。
+                    </li>
+                    <li>
+                      找不到思路时点底部 <strong className="text-amber-300">「找提示」</strong>，
+                      它会指向<strong className="text-white">能推进目标</strong>的那一步，而不只是随便一个能消的位置。
+                    </li>
+                    <li>
+                      连续 <strong className="text-white">9 秒</strong>没有操作会自动给出一次提示，帮你保持节奏。
+                    </li>
+                    <li>
+                      通关后解锁下一关并存档星级。想纯爽玩，点左侧<strong className="text-purple-300">「游戏模式」面板</strong>切到外挂模式。
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-purple-500/10 border border-purple-400/25 text-slate-200">
+                  <h4 className="font-semibold text-purple-300 text-sm mb-1.5">两种模式，一个游戏</h4>
+                  <p className="leading-relaxed">
+                    游戏<strong className="text-white">默认以闯关模式启动</strong>，左上角左侧有一个可以展开的<strong className="text-white">「游戏模式」面板</strong>：
+                    <br />
+                    🟢 <strong className="text-emerald-300">闯关模式</strong> —— 有限步数、关卡目标、星级评分与进度存档，走的是正经挑战路线。
+                    <br />
+                    🟣 <strong className="text-purple-300">外挂模式</strong> —— 30 项解压特权随便用，本局<strong>不计星级、不解锁关卡</strong>，纯粹放松。
+                    <br />
+                    两种模式共用同一个棋盘与存档，<strong className="text-white">随时互相切换</strong>；切回闯关模式会重开当前关卡，保证正式存档干干净净。
+                  </p>
+                </div>
               </div>
             )}
 
@@ -281,10 +318,31 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                 <div>
                   <h3 className="text-base font-bold text-white mb-1.5 flex items-center gap-2">
                     <Wand2 className="w-4 h-4 text-purple-400" />
-                    <span>解压开挂作弊神器使用说明</span>
+                    <span>外挂模式特权</span>
                   </h3>
                   <p className="text-slate-400">
-                    点击游戏画面左上角的「⚡ 开挂神器」按钮，即可展开强大的 8 大解压辅助神通：
+                    游戏左侧有一个<strong className="text-purple-300">「游戏模式」面板</strong>，展开它点一下「外挂模式」就能开启 30 项解压特权。
+                    两种模式共用同一个棋盘与存档，随时互相切换。外挂模式是纯粹的爽玩空间：
+                    <strong className="text-amber-300">本局不计入星级、不解锁主线、不写入通关进度</strong>，随时切回闯关模式继续你的正经存档。
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-purple-500/10 border border-purple-400/30 text-slate-300 text-[11px] leading-relaxed">
+                  <strong className="text-purple-200 block mb-1">常用几项：</strong>
+                  <p>
+                    🔨 <strong>魔法粉碎锤</strong>：点击任意水果 / 冰块 / 蜜罐直接敲碎，不消耗步数。
+                  </p>
+                  <p className="mt-1">
+                    🪄 <strong>自由对换棒</strong>：无视三消规则随意调换两颗水果。
+                  </p>
+                  <p className="mt-1">
+                    🌈 <strong>召唤彩虹果 / 炸弹雨</strong>：凭空变出特殊水果，随时引爆全场。
+                  </p>
+                  <p className="mt-1">
+                    ♾️ <strong>无限步数</strong>：剩余步数变为 ∞，想玩多久玩多久。
+                  </p>
+                  <p className="mt-1">
+                    🤖 <strong>自动消除挂</strong>：挂机代打，自动连消并通关，适合边看视频边放松。
                   </p>
                 </div>
 
@@ -292,7 +350,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-amber-300 font-bold text-sm">
                       <Hammer className="w-4 h-4" />
-                      <span>1. 魔法粉碎锤</span>
+                      <span>魔法粉碎锤</span>
                     </div>
                     <p className="text-slate-400">
                       开启后鼠标点击盘面上的任意一个水果、冰块或蜜罐，直接将其瞬间敲碎粉碎，不消耗步数，扫清死角障碍。
@@ -302,17 +360,17 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-purple-300 font-bold text-sm">
                       <Wand2 className="w-4 h-4" />
-                      <span>2. 自由对换棒</span>
+                      <span>自由对换棒</span>
                     </div>
                     <p className="text-slate-400">
-                      开启后打破“必须形成 3 连消”的规则限制！你可以随意调换任意两颗水果，即使无法消除也不会弹回，随心所欲搭建 5 连消彩虹果阵型！
+                      开启后打破“必须形成 3 连消”的规则限制！随意调换任意两颗水果，即使无法消除也不会弹回，随心所欲搭建 5 连消彩虹果阵型！
                     </p>
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-pink-300 font-bold text-sm">
                       <Sparkles className="w-4 h-4" />
-                      <span>3. 召唤彩虹果</span>
+                      <span>召唤彩虹果</span>
                     </div>
                     <p className="text-slate-400">
                       一键在盘面上直接凭空变出一颗「七彩极光果」，随时享受全屏同色大消除的极致快感。
@@ -322,17 +380,17 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-rose-300 font-bold text-sm">
                       <Bomb className="w-4 h-4" />
-                      <span>4. 全屏炸弹雨</span>
+                      <span>全屏炸弹雨</span>
                     </div>
                     <p className="text-slate-400">
-                      随机将盘面上的 5 颗普通水果瞬间进化升级为炸弹果与条纹果，下一秒即可引爆全场连锁。
+                      随机将盘面上的普通水果瞬间进化升级为炸弹果与条纹果，下一秒即可引爆全场连锁。
                     </p>
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-cyan-300 font-bold text-sm">
                       <Flame className="w-4 h-4" />
-                      <span>5. 一键大清屏</span>
+                      <span>一键大清屏</span>
                     </div>
                     <p className="text-slate-400">
                       引爆宇宙级果汁冲击波，瞬间席卷消除整张棋盘上所有的水果与障碍，并从上方倾泻填满一整批全新水果！
@@ -341,18 +399,8 @@ export const ManualModal: React.FC<ManualModalProps> = ({
 
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
                     <div className="flex items-center gap-2 text-emerald-300 font-bold text-sm">
-                      <PlusCircle className="w-4 h-4" />
-                      <span>6. 补充 20 步</span>
-                    </div>
-                    <p className="text-slate-400">
-                      当剩余步数紧张时，一键直接增加 20 步剩余步数，从容达成三星关卡目标。
-                    </p>
-                  </div>
-
-                  <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
-                    <div className="flex items-center gap-2 text-emerald-300 font-bold text-sm">
                       <InfinityIcon className="w-4 h-4" />
-                      <span>7. 无限步数模式</span>
+                      <span>无限步数模式</span>
                     </div>
                     <p className="text-slate-400">
                       开启后剩余步数变为「∞ 无限」，消除不再消耗步数，专为纯粹沉浸解压、想玩多久就玩多久的玩家打造。
@@ -360,12 +408,22 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
-                    <div className="flex items-center gap-2 text-amber-300 font-bold text-sm">
-                      <Crown className="w-4 h-4" />
-                      <span>8. 一秒三星通关</span>
+                    <div className="flex items-center gap-2 text-emerald-300 font-bold text-sm">
+                      <PlusCircle className="w-4 h-4" />
+                      <span>补充步数</span>
                     </div>
                     <p className="text-slate-400">
-                      直接达成当前关卡的所有目标并以 3 星高分结算，助你快速解锁后续主线与全部隐藏 3D 秘境！
+                      当剩余步数紧张时，一键直接增加 30 / 100 步剩余步数，从容达成三星关卡目标。
+                    </p>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-slate-800/40 border border-white/5 space-y-1.5">
+                    <div className="flex items-center gap-2 text-amber-300 font-bold text-sm">
+                      <Crown className="w-4 h-4" />
+                      <span>一键秒通关</span>
+                    </div>
+                    <p className="text-slate-400">
+                      直接达成当前关卡的所有目标并结算，助你快速体验全部隐藏 3D 秘境（不影响正式存档）。
                     </p>
                   </div>
                 </div>
